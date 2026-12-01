@@ -37,7 +37,11 @@ Jamie is my personal agent. Think of him as a second brain that does the work fo
 | [`src/schema.ts`](src/schema.ts) | The brain's tables and default limits |
 | [`src/http.ts`](src/http.ts) | Secure endpoint for Claude and ChatGPT |
 | [`src/db.ts`](src/db.ts) | Postgres connection and settings |
-| [`skill/SKILL.md`](skill/SKILL.md) | Jamie's rules and workflows for Claude |
+| [`src/playbook.ts`](src/playbook.ts) | Every workflow's rules, served to any client by `jamie_playbook` |
+| [`src/kit.ts`](src/kit.ts) | Browser kit: read, fill and attach a resume to a whole form in a few calls |
+| [`skill/SKILL.md`](skill/SKILL.md) | Claude bootstrap (rules come from the connector) |
+| [`clients/chatgpt.md`](clients/chatgpt.md) | ChatGPT bootstrap |
+| [`docs/token-audit.md`](docs/token-audit.md) | Token cost of each step, before and after |
 
 A taste: before any email goes out, the server itself checks the limits, so the model can't skip them.
 

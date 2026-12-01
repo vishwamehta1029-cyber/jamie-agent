@@ -8,12 +8,14 @@ import { q, one, getSetting, setSetting, transaction } from "./db.js";
 import { loadItems, seedStylist } from "./stylist.js";
 import { buildModel, renderPdf } from "./stylistResume.js";
 import { extractSalary } from "./scoutParse.js";
+import { resumeLink } from "./links.js";
+import { gmailToken, gmail } from "./entrepreneur.js";
 import {
   pickVariant, salaryFor, resolveStandard, checkAnswer, numberTokens, detectAts, normRole,
   ATS_PLAYBOOK, RESUME_FILES, type Variant, type Question, type Filled,
 } from "./adminRules.js";
 
-const ok = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] });
+const ok = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data) }] });
 
 async function activeFactIds(query = q): Promise<Set<number>> {
   return new Set((await query("SELECT id FROM facts WHERE active")).map((r: any) => r.id));
@@ -44,6 +46,27 @@ async function massToday(find = one): Promise<{ used: number; cap: number }> {
   const cap = Number((await getSetting("mass_apps_daily_cap", find)) ?? 45);
   const r = await find("SELECT count(*) n FROM applications WHERE tier = 'mass' AND status = 'submitted' AND submitted_at >= date_trunc('day', now() AT TIME ZONE 'America/Los_Angeles') AT TIME ZONE 'America/Los_Angeles'");
   return { used: Number(r?.n ?? 0), cap };
+}
+
+
+// Past application confirmations or outreach to this company, checked with the server's own Gmail
+// connection so the model doesn't run (and read) a Gmail search for every job.
+async function gmailPrior(company: string): Promise<{ checked: boolean; confirmations?: number; outreach?: number; sample?: string[] }> {
+  if (!process.env.GMAIL_REFRESH_TOKEN) return { checked: false };
+  try {
+    const token = await gmailToken();
+    const name = company.replace(/["()]/g, " ").replace(/\s+/g, " ").trim();
+    const count = async (query: string) => {
+      const r = await gmail(token, `messages?maxResults=3&q=${encodeURIComponent(query)}`);
+      if (r.status !== 200) throw new Error(`Gmail HTTP ${r.status}`);
+      return (r.json?.messages ?? []).length as number;
+    };
+    const confirmations = await count(`"${name}" ("thank you for applying" OR "application received" OR "we received your application" OR "thanks for applying") newer_than:365d -in:sent`);
+    const outreach = await count(`in:sent "${name}" newer_than:365d`);
+    return { checked: true, confirmations, outreach };
+  } catch {
+    return { checked: false };
+  }
 }
 
 export async function renderResume(variant: Variant) {
@@ -82,7 +105,7 @@ export async function adminStatus() {
 }
 
 const workerToken = z.string().uuid().optional();
-const platform = z.enum(["claude", "chatgpt"]);
+const platform = z.string().min(1).max(40).describe("Which client: claude, chatgpt, or any other");
 const checkpoint = z.object({
   stage: z.enum(["saved_jobs", "scout_search", "applying", "reconcile"]),
   scout_run_id: z.number().int().positive().optional(),
@@ -246,12 +269,13 @@ export function registerAdministratorTools(server: McpServer) {
       inputSchema: {
         company: z.string(), role: z.string(), url: z.string(),
         scout_job_id: z.number().int().optional(),
-        job_description: z.string().optional().describe("Posting text, used for the resume pick and salary range"),
+        job_description: z.string().optional().describe("Only for jobs not from Scout. With scout_job_id the server already has the posting; do not send it."),
         tier: z.enum(["mass", "quality"]).optional(),
         location: z.string().optional(),
         source: z.string().optional().describe("Where the job was found (LinkedIn, company site...)"),
         run_id: z.number().int().optional().describe("From jamie_admin_start_run"),
         worker_token: workerToken,
+        force_after_gmail: z.boolean().optional().describe("Only when Vishwa says to apply despite a past confirmation from this company"),
       },
     },
     async (a) => transaction(async ({ q, one }) => {
@@ -269,6 +293,11 @@ export function registerAdministratorTools(server: McpServer) {
       }
       const dup = await findDuplicate(a.company, a.role, a.url, q);
       if (dup) return ok({ skip: true, reason: `already ${dup.status} (application #${dup.id})`, application: dup });
+      const prior = a.force_after_gmail ? { checked: false } : await gmailPrior(a.company);
+      if (prior.checked && (prior.confirmations ?? 0) > 0) {
+        if (a.scout_job_id) await q("UPDATE jobs SET status = 'skipped' WHERE id = $1", [a.scout_job_id]);
+        return ok({ skip: true, reason: `Gmail has an application confirmation from ${a.company} in the last year, so this job was skipped. Move to the next job. If Vishwa wants it anyway, prepare again with force_after_gmail true.`, gmail: prior });
+      }
       const tier = a.tier ?? "mass";
       if (tier === "mass") {
         const m = await massToday(one);
@@ -276,29 +305,35 @@ export function registerAdministratorTools(server: McpServer) {
       }
       const ats = detectAts(a.url);
       const signedIn = await one("SELECT id FROM applications WHERE status = 'retry' AND lower(company) = lower($1) LIMIT 1", [a.company]);
-      const pv = pickVariant(a.role, a.job_description ?? "");
-      const range = extractSalary(a.job_description ?? "");
+      // Use the posting Scout already stored, so the model never copies it into this call
+      const job = a.scout_job_id ? await one("SELECT description, resume FROM jobs WHERE id = $1", [a.scout_job_id]) : null;
+      const jd = a.job_description ?? job?.description ?? "";
+      const pv = pickVariant(a.role, jd);
+      const range = extractSalary(jd);
       const autopilot = (await getSetting("admin_autopilot", one)) !== false;
       const app = await one(
         `INSERT INTO applications (company, role, url, location, ats, resume_used, tier, status, job_id, jd_text, source, autopilot, run_id)
          VALUES ($1,$2,$3,$4,$5,$6,$7,'in_progress',$8,$9,$10,$11,$12) RETURNING id`,
-        [a.company, a.role, a.url, a.location ?? null, ats, RESUME_FILES[pv.variant], tier, a.scout_job_id ? String(a.scout_job_id) : null, a.job_description ?? null, a.source ?? "LinkedIn", autopilot, a.run_id ?? null]
+        [a.company, a.role, a.url, a.location ?? null, ats, RESUME_FILES[pv.variant], tier, a.scout_job_id ? String(a.scout_job_id) : null, jd || null, a.source ?? "LinkedIn", autopilot, a.run_id ?? null]
       );
       if (a.scout_job_id) await q("UPDATE jobs SET status = 'handed_off' WHERE id = $1", [a.scout_job_id]);
-      const lessons = await q("SELECT lesson FROM lessons WHERE topic = $1 OR topic = 'ats:any' ORDER BY id DESC LIMIT 15", [`ats:${ats}`]);
+      const lessons = await q(
+        `SELECT left(lesson, 450) lesson FROM lessons WHERE topic = $1 OR topic = 'ats:any'
+         ORDER BY (lesson ILIKE '%' || $2 || '%') DESC, id DESC LIMIT 5`, [`ats:${ats}`, a.company]);
       const play = { ...ATS_PLAYBOOK[ats] };
       if (signedIn) { play.handoff = undefined; await q("UPDATE applications SET status = 'skipped', notes = concat_ws(E'\\n', notes, 'Retried after Vishwa signed in') WHERE id = $1", [signedIn.id]); }
       return ok({
         vishwa_signed_in: !!signedIn,
         application_id: app.id,
+        gmail_checked: prior.checked ? { confirmations: 0, outreach: (prior as any).outreach ?? 0 } : "not checked by server: search Gmail yourself before submitting",
         autopilot,
         resume: { variant: pv.variant, filename: RESUME_FILES[pv.variant], why: pv.why },
-        salary: salaryFor(a.job_description ?? "", range),
+        salary: salaryFor(jd, range),
         ats, upload_resume_to: play.resume, ats_notes: play.notes, lessons: lessons.map((l: any) => l.lesson),
         handoff: play.handoff ?? null,
         next: play.handoff
           ? `Call jamie_admin_done outcome "handoff" with reason "${play.handoff}".`
-          : "jamie_admin_resume, upload it, read every field, then jamie_admin_fill with all questions.",
+          : "jamie_admin_resume (link), attach it, scan the form, then jamie_admin_fill with all questions.",
       });
     })
   );
@@ -306,12 +341,19 @@ export function registerAdministratorTools(server: McpServer) {
   server.registerTool(
     "jamie_admin_resume",
     {
-      description: "Administrator: the current approved resume as a PDF (rendered live from Stylist, so always the latest version). Write base64 to /mnt/user-data/outputs/jamie/<filename> (the Chrome upload tool only accepts files under /mnt/user-data/outputs), then upload that path with the browser's file upload tool. Never use an older copy.",
-      inputSchema: { variant: z.enum(["fde", "ai_engineer", "gtm"]) },
+      description: "Administrator: the current approved resume (rendered live from Stylist). Default returns a 15-minute download link, not the file: attach it in the page with the playbook's attach snippet, or download it and upload it. Send have_sha256 from an earlier call to skip work when nothing changed. format=base64 only if your client can do neither.",
+      inputSchema: {
+        variant: z.enum(["fde", "ai_engineer", "gtm"]),
+        format: z.enum(["link", "base64"]).optional(),
+        have_sha256: z.string().optional().describe("sha256 of a copy you already saved this session"),
+      },
     },
-    async ({ variant }) => {
+    async ({ variant, format, have_sha256 }) => {
       const r = await renderResume(variant);
-      return ok({ filename: r.filename, bytes: r.pdf.length, pages: r.pages, sha256: r.sha256, save_to: `/mnt/user-data/outputs/jamie/${r.filename}`, base64: r.pdf.toString("base64") });
+      const base = { filename: r.filename, pages: r.pages, sha256: r.sha256 };
+      if (have_sha256 && have_sha256 === r.sha256) return ok({ ...base, unchanged: true, next: "Reuse the copy you already have." });
+      if (format === "base64") return ok({ ...base, bytes: r.pdf.length, base64: r.pdf.toString("base64") });
+      return ok({ ...base, url: resumeLink(variant), expires_in_min: 15 });
     }
   );
 

@@ -1,6 +1,6 @@
 # Administrator
 
-**Version 1.0, Nov 20, 2026**
+**Version 1.1, Dec 1, 2026** (token diet: see `docs/token-audit.md`)
 
 Administrator applies to jobs end to end. It takes the next job from Scout, uploads the right resume, fills every field, submits, and logs it. It runs on **autopilot**: Vishwa turned off every approval stop on Nov 20, 2026 (setting `admin_autopilot`, on by default).
 
@@ -24,8 +24,8 @@ Administrator applies to jobs end to end. It takes the next job from Scout, uplo
 ## 2. Resume upload (hard-coded)
 
 1. `jamie_admin_prepare` decides the variant: `fde`, `ai_engineer` or `gtm`.
-2. `jamie_admin_resume` returns the PDF (base64) and its file name: `Vishwa_Mehta_Resume_FDE.pdf`, `Vishwa_Mehta_Resume_AI_Engineer.pdf`, or `Vishwa_Mehta_Resume_GTM.pdf`.
-3. Write it to `/mnt/user-data/outputs/jamie/<file name>` (the Chrome upload tool only accepts files under `/mnt/user-data/outputs`) and upload it with the browser's file-upload tool to the input that `upload_resume_to` describes. Never click the file input (that opens a picker); find it with `find` or `read_page` and upload by ref.
+2. `jamie_admin_resume` returns a signed 15-minute link to the live PDF and its file name (not the file itself, which cost ~8,000 tokens per application as base64).
+3. Clients that can run page JavaScript attach it with the kit: `await __jamie.attach(url, filename)`. Other clients download the link and upload the file. Only if neither works: `format: "base64"`.
 4. If the form offers saved resumes (LinkedIn Easy Apply), upload this one and make sure only it is selected.
 
 ## 3. The loop
@@ -33,8 +33,8 @@ Administrator applies to jobs end to end. It takes the next job from Scout, uplo
 0. `jamie_admin_start_run` first. `stop` → report the reason and end.
 0b. **Her LinkedIn picks.** Open https://www.linkedin.com/jobs-tracker/ (Saved). For each saved job: open it, `get_page_text`, and send it to `jamie_scout_add_job` with source `linkedin_saved` and `external_id` = the LinkedIn job id. Code dedupes, so re-reading the tracker every run is safe. Her picks skip Scout's rules (only "already applied" rejects one) and go first in the queue.
 1. `jamie_admin_queue` → pick the top job.
-2. Gmail search for a past confirmation or outreach to the company (connector step). Found one → `jamie_admin_done` skipped.
-3. `jamie_admin_prepare` with the posting text and the `run_id`. `skip` or `stop` → do what it says. `handoff` → `jamie_admin_done` handoff.
+2. `jamie_admin_prepare` with the `scout_job_id` and the `run_id` (no posting text: the server has it). The server checks Gmail for past confirmations; if it could not, `gmail_checked` says so and you search Gmail once.
+3. (merged into step 2) `skip` or `stop` → do what it says. `handoff` → `jamie_admin_done` handoff.
 4. Upload the resume (section 2).
 5. Read every field on every page. Send them all to `jamie_admin_fill` with label, type, options, required, max_chars.
 6. Fill `filled` exactly as given. Write `needs_writing` from brain facts, mirroring the posting's keywords. Run `jamie_admin_check`; fix until clean.

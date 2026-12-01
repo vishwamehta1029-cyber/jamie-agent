@@ -12,7 +12,7 @@ import { detectBoard, fetchBoard, probeCompany, type Posting, type Ats } from ".
 // The LLM only supplies LinkedIn page text (no public feed) and presents results. Spec: agents/scout.md
 
 const ok = (data: unknown) => ({
-  content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }],
+  content: [{ type: "text" as const, text: JSON.stringify(data) }],
 });
 
 const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
@@ -213,13 +213,30 @@ export async function evaluate(j: RawJob, r: Rules, skills: Set<string>): Promis
   };
 }
 
+// LinkedIn's public guest endpoint returns one posting without sign-in. Reading it here means the
+// model never copies a 5,000-token page into a tool call. Returns null when LinkedIn refuses.
+export async function fetchLinkedInGuest(jobId: string): Promise<string | null> {
+  try {
+    const r = await fetch(`https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/${jobId}`, {
+      headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131 Safari/537.36", "Accept-Language": "en-US" },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!r.ok) return null;
+    const html = await r.text();
+    const t = htmlToText(html).replace(/\n{3,}/g, "\n\n").trim();
+    return t.length > 200 ? t.slice(0, 20000) : null;
+  } catch {
+    return null;
+  }
+}
+
 async function save(j: RawJob, e: Evaluation): Promise<number> {
   const salary = (e.extracted.salary as any) ?? null;
   const row = await one(
     `INSERT INTO jobs (run_id, source, external_id, url, company, real_employer, role, location, work_mode, posted_at,
        is_repost, repost_proof, min_years, years_quote, requires_cs_degree, swe_focused, is_agency, hiring_manager,
-       salary_min, salary_max, skills, signals, fit_score, fit_reason, resume, flags, status, reject_reasons, extracted)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29)
+       salary_min, salary_max, skills, signals, fit_score, fit_reason, resume, flags, status, reject_reasons, extracted, description)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30)
      ON CONFLICT DO NOTHING RETURNING id`,
     [
       j.run_id ?? null, j.source, j.external_id ?? null, j.url, j.company.trim(), j.real_employer ?? null, j.role.trim(),
@@ -227,7 +244,7 @@ async function save(j: RawJob, e: Evaluation): Promise<number> {
       e.min_years, e.years_quote, !!(e.extracted.cs_degree as any)?.required, isSweFocused(j.role), !!e.extracted.agency,
       j.hiring_manager ?? null, salary?.min ?? null, salary?.max ?? null, e.skills,
       JSON.stringify({ recently_funded: !!j.recently_funded, yc: !!j.yc }), e.fit_score, e.fit_reason, e.resume, e.flags,
-      e.verdict, e.reasons, JSON.stringify(e.extracted),
+      e.verdict, e.reasons, JSON.stringify(e.extracted), j.description ? String(j.description).slice(0, 20000) : null,
     ]
   );
   if (!row) return 0;
@@ -445,7 +462,7 @@ export function registerScoutTools(server: McpServer) {
         role: z.string(),
         location: z.string().optional(),
         work_mode: z.enum(["remote", "hybrid", "onsite"]).optional(),
-        page_text: z.string().describe("The full text of the job page, copied as-is (get_page_text)"),
+        page_text: z.string().optional().describe("Only if the server asks for it (need_page_text). For LinkedIn jobs send external_id instead: the server fetches the posting itself, which saves thousands of tokens."),
         hiring_manager: z.string().optional().describe("Only if the page names one"),
         real_employer: z.string().optional(),
         recently_funded: z.boolean().optional(),
@@ -455,7 +472,14 @@ export function registerScoutTools(server: McpServer) {
     async (a) => {
       const dup = await findDuplicate({ source: a.source, external_id: a.external_id, url: a.url, company: a.company, role: a.role });
       if (dup) return ok({ verdict: "duplicate", existing: dup });
-      const text = /<[a-z][\s\S]*>/i.test(a.page_text) ? htmlToText(a.page_text) : a.page_text;
+      let pageText = a.page_text ?? "";
+      if (!pageText.trim()) {
+        const board0 = detectBoard(a.url);
+        const liId = a.external_id ?? a.url.match(/linkedin\.com\/jobs\/view\/(?:[^/]*-)?(\d+)/)?.[1] ?? a.url.match(/currentJobId=(\d+)/)?.[1];
+        if (liId && /^\d+$/.test(liId)) pageText = (await fetchLinkedInGuest(liId)) ?? "";
+        if (!pageText && !board0) return ok({ verdict: "need_page_text", reason: "The server could not read this posting on its own. Send the job description text (just the description, not the whole page) in page_text." });
+      }
+      const text = /<[a-z][\s\S]*>/i.test(pageText) ? htmlToText(pageText) : pageText;
       const posted = parseLinkedInPosted(text);
       const raw: RawJob = {
         run_id: a.run_id ?? null, source: a.source, external_id: a.external_id ?? null, url: a.url, company: a.company,
@@ -475,6 +499,7 @@ export function registerScoutTools(server: McpServer) {
           raw.description = match.description || text;
         }
       }
+      if (!String(raw.description ?? "").trim()) return ok({ verdict: "need_page_text", reason: "No posting text found. Send just the job description in page_text." });
       const r = await rules();
       const e = await evaluate(raw, r, await herSkills());
       const id = await save(raw, e);

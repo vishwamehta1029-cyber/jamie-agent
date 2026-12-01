@@ -6,7 +6,7 @@ import { q, one } from "./db.js";
 // then improves them and suggests what to iterate on. Spec: agents/project-lab.md
 
 const ok = (data: unknown) => ({
-  content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }],
+  content: [{ type: "text" as const, text: JSON.stringify(data) }],
 });
 
 export const ACTIVE_STATUSES = ["audit", "shipping", "improving"];

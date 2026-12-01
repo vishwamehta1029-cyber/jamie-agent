@@ -2,6 +2,10 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "rewrites": [
     {
+      "source": "/r/:variant/:exp/:sig",
+      "destination": "/api/mcp?view=signed_resume&variant=:variant&exp=:exp&sig=:sig"
+    },
+    {
       "source": "/public/portfolio.json",
       "destination": "/api/mcp?view=portfolio"
     },
@@ -12,6 +16,10 @@
     {
       "source": "/:secret/mcp",
       "destination": "/api/mcp?k=:secret"
+    },
+    {
+      "source": "/:secret/mcp/:profile",
+      "destination": "/api/mcp?k=:secret&tools=:profile"
     },
     {
       "source": "/:secret/brain",
