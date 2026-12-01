@@ -9,7 +9,7 @@ import { extractSkills } from "./scoutParse.js";
 // (provenance, approved numbers only, no em dashes, skills from the brain, one page, safe HTML),
 // approved once, then published everywhere at the same moment. Spec: agents/stylist.md
 
-const ok = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] });
+const ok = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data) }] });
 
 // Key-order-independent JSON, so a change read back from the database compares equal to a new one
 const stable = (v: any): string =>

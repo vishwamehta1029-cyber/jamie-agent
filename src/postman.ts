@@ -14,7 +14,7 @@ import { BOUNCE_QUERY, bounceRecipients, buildMime } from "./entrepreneurRules.j
 import { renderResume } from "./administrator.js";
 import { pickVariant, RESUME_FILES, type Variant } from "./adminRules.js";
 
-const ok = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] });
+const ok = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data) }] });
 const sha = (s: string | Buffer) => createHash("sha256").update(s).digest("hex");
 const norm = (s: string) => s.trim().toLowerCase();
 

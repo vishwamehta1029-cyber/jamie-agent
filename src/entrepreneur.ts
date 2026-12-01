@@ -15,7 +15,7 @@ import {
   envInt, envFlag, type YcCompany, type FounderIn, type Filled,
 } from "./entrepreneurRules.js";
 
-const ok = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] });
+const ok = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data) }] });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const TODAY = "date_trunc('day', now() AT TIME ZONE 'America/Los_Angeles') AT TIME ZONE 'America/Los_Angeles'";
 const UA = { "user-agent": "Mozilla/5.0 (compatible; JamieEntrepreneur/1.0; +https://vishwamehta.vercel.app/)" };

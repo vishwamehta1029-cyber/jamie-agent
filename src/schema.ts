@@ -305,6 +305,7 @@ CREATE TABLE IF NOT EXISTS stylist_changes (
 
 -- Administrator: applies end to end; autopilot set by Vishwa on Nov 20, 2026
 ALTER TABLE applications ADD COLUMN IF NOT EXISTS jd_text TEXT;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS description TEXT;
 ALTER TABLE applications ADD COLUMN IF NOT EXISTS source TEXT;
 ALTER TABLE applications ADD COLUMN IF NOT EXISTS autopilot BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE applications ADD COLUMN IF NOT EXISTS handoff_reason TEXT;

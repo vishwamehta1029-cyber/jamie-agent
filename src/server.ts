@@ -8,9 +8,11 @@ import { registerStylistTools, stylistPendingCount } from "./stylist.js";
 import { registerAdministratorTools, adminStatus } from "./administrator.js";
 import { registerPostmanTools, postmanStatus } from "./postman.js";
 import { registerEntrepreneurTools, entrepreneurStatus } from "./entrepreneur.js";
+import { applyProfile } from "./profiles.js";
+import { playbook, AGENTS } from "./playbook.js";
 
 const ok = (data: unknown) => ({
-  content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }],
+  content: [{ type: "text" as const, text: JSON.stringify(data) }],
 });
 
 const norm = (s: string) => s.trim().toLowerCase();
@@ -215,17 +217,80 @@ export function applyPattern(pattern: string, first: string, last: string, domai
   return `${local}@${norm(domain)}`;
 }
 
-export function buildServer() {
-  const server = new McpServer({ name: "jamie", version: "0.8.0" });
+const clip = (s: unknown, n: number) => {
+  const t = String(s ?? "");
+  return t.length > n ? t.slice(0, n - 1) + "…" : t;
+};
+
+// Short session status (~400 tokens instead of ~5,000). Long lists stay in the database.
+async function briefStatus(platform: string) {
+  const handoff = await one<any>("SELECT platform, summary, next_steps, open_items, created_at FROM handoffs ORDER BY created_at DESC LIMIT 1");
+  const pend = await one<any>(
+    `SELECT count(*) FILTER (WHERE status = 'in_progress')::int in_progress,
+            count(*) FILTER (WHERE status = 'awaiting_approval')::int awaiting_approval
+     FROM applications WHERE status IN ('in_progress','awaiting_approval')`
+  );
+  const bounce = await one<any>(
+    `SELECT count(*)::int due, min(s.sent_at) oldest,
+            count(*) FILTER (WHERE s.sent_at > now() - interval '3 days')::int recent
+     FROM sends s WHERE NOT s.bounced AND ((NOT s.checked_1h AND s.sent_at < now() - interval '1 hour')
+        OR (NOT s.checked_24h AND s.sent_at < now() - interval '24 hours'))`
+  );
+  const lab = await activeProject();
+  const lp: any = lab ? await labProgress(lab.id) : null;
+  const g: any = await guardrailStatus();
+  const admin: any = await adminStatus();
+  const ent: any = await entrepreneurStatus();
+  return {
+    platform,
+    last_handoff: handoff ? { ...handoff, summary: clip(handoff.summary, 400), next_steps: clip(handoff.next_steps, 300) } : null,
+    guardrails: { can_send: g.can_send, blocks: g.blocks, warnings: g.warnings, sent_today: g.counters?.sent_today, mass_apps: g.counters?.mass_apps },
+    waiting_on_vishwa: {
+      admin_handoffs: admin?.handoffs_waiting_for_vishwa ?? 0,
+      stylist_changes: await stylistPendingCount(),
+      applications: pend,
+    },
+    administrator: { paused: admin?.paused ?? null, submitted_24h: admin?.submitted_by_autopilot_last_24h ?? 0 },
+    scout_shortlisted: await shortlistCount(),
+    bounce_checks_due: bounce,
+    project_lab: lp ? { project: lp.project, bar: lp.progress?.bar, next: lp.next_tasks?.[0]?.title ?? null, nudge: lp.nudge ?? null } : null,
+    entrepreneur: ent ? { enabled: ent.enabled, ready_to_send: ent.today?.ready_to_send, last_error: ent.last_error?.error ? clip(ent.last_error.error, 160) : null } : null,
+    next: "Call jamie_playbook with the agent you are running (administrator, scout, postman, outreach, project_lab, stylist). Details: jamie_start_session detail=full.",
+  };
+}
+
+export function buildServer(profile = "all") {
+  const server = new McpServer(
+    { name: "jamie", version: "0.9.0" },
+    { instructions: "Jamie is Vishwa's personal agent. Call jamie_start_session first, then jamie_playbook for the workflow. The playbook holds every rule; follow it on any client." }
+  );
+  applyProfile(server, profile);
+
+  server.registerTool(
+    "jamie_playbook",
+    {
+      description: "The rules and steps for one Jamie workflow, the same on every client. Call after jamie_start_session. browser: js if you can run JavaScript in the page, upload if you can only browse and upload files. include_kit returns the page script that reads and fills forms in one call.",
+      inputSchema: {
+        agent: z.enum(AGENTS as [string, ...string[]]),
+        browser: z.enum(["js", "upload", "none"]).optional(),
+        include_kit: z.boolean().optional(),
+      },
+    },
+    async ({ agent, browser, include_kit }) => ok(playbook(agent, browser ?? "js", !!include_kit))
+  );
 
   server.registerTool(
     "jamie_start_session",
     {
       description:
-        "ALWAYS call first in any Jamie session (Claude or ChatGPT). Returns the last handoff note, guardrail status, pending approvals, sends needing a bounce check, and recent lessons.",
-      inputSchema: { platform: z.enum(["claude", "chatgpt"]) },
+        "ALWAYS call first in any Jamie session (any client). Returns a short status: last handoff, guardrails, counts of pending work. Then call jamie_playbook for the workflow you are running. detail=full returns the long lists.",
+      inputSchema: {
+        platform: z.string().min(1).max(40).describe("Which client: claude, chatgpt, or any other"),
+        detail: z.enum(["brief", "full"]).optional(),
+      },
     },
-    async ({ platform }) => {
+    async ({ platform, detail }) => {
+      if (detail !== "full") return ok(await briefStatus(platform));
       const handoff = await one("SELECT * FROM handoffs ORDER BY created_at DESC LIMIT 1");
       const awaiting = await q(
         "SELECT id, company, role, status, updated_at FROM applications WHERE status IN ('in_progress','awaiting_approval') ORDER BY updated_at DESC LIMIT 20"
@@ -271,7 +336,7 @@ export function buildServer() {
       description:
         "Call at the end of every session, or whenever stopping mid-task, so the other platform can pick up. Be specific: company, role, which step, what is waiting on Vishwa.",
       inputSchema: {
-        platform: z.enum(["claude", "chatgpt"]),
+        platform: z.string().min(1).max(40).describe("Which client: claude, chatgpt, or any other"),
         summary: z.string(),
         next_steps: z.string().optional(),
         open_items: z.array(z.string()).optional(),
