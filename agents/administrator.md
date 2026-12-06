@@ -1,6 +1,6 @@
 # Administrator
 
-**Version 1.1, Dec 1, 2026** (token diet: see `docs/token-audit.md`)
+**Version 1.2, Dec 5, 2026** (token diet: see `docs/token-audit.md`; v1.2: `prepare` returns the resume link and kit, `__jamie.run` and `__jamie.confirmed` cut round trips)
 
 Administrator applies to jobs end to end. It takes the next job from Scout, uploads the right resume, fills every field, submits, and logs it. It runs on **autopilot**: Vishwa turned off every approval stop on Nov 20, 2026 (setting `admin_autopilot`, on by default).
 

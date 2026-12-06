@@ -4,6 +4,12 @@
 //   __jamie.fill({i: value, ...})  -> fills text, selects, radios, checkboxes in one call
 //   __jamie.attach(url, name, i?)  -> downloads the resume link and attaches it to the file input
 //   __jamie.tracker()              -> LinkedIn Jobs tracker cards: [{id, text}]
+//   await __jamie.run({i: value}, resumeUrl, filename)
+//                                  -> attach + fill in one call; returns only counts, failures,
+//                                     required fields still empty and visible form errors
+//   __jamie.confirmed()            -> after Submit: {confirmed, text, errors} read from page text,
+//                                     so no confirmation screenshot is needed
+//   __jamie.errors()               -> visible alerts and invalid fields
 // One scan is ~300-800 tokens; reading the same form with screenshots or the accessibility
 // tree is 5,000-20,000. The kit never clicks Submit.
 export const KIT = String.raw`(()=>{if(window.__jamie)return'kit ready';const J=window.__jamie={f:{}};
@@ -43,6 +49,16 @@ J.attach=async(url,name,i)=>{let e=i!=null&&J.f[i]?J.f[i][0]:null;if(!e){const f
 if(!e)return'no file input';const r=await fetch(url).catch(()=>null);if(!r||!r.ok)return'download blocked: upload the file another way';
 const b=await r.blob();const dt=new DataTransfer();dt.items.add(new File([b],name,{type:'application/pdf'}));e.files=dt.files;
 ['input','change'].forEach(n=>e.dispatchEvent(new Event(n,{bubbles:true})));return'attached '+name+' ('+b.size+' bytes)'};
+J.errors=()=>{const seen={},out=[];document.querySelectorAll('[role=alert],[aria-live=assertive],[aria-invalid=true]').forEach(e=>{if(!V(e))return;
+const t=(/^(INPUT|SELECT|TEXTAREA)$/.test(e.tagName)?'invalid: '+(own(e)||near(e)||e.name):T(e)).slice(0,120);if(t&&!seen[t]){seen[t]=1;out.push(t)}});return out.slice(0,6)};
+J.run=async(vals,url,name)=>{if(!Object.keys(J.f).length)return JSON.stringify({error:'call __jamie.scan() first'});const out={};
+if(url){try{out.attached=await J.attach(url,name)}catch(x){out.attached='attach failed: '+x+'; upload the file another way'}}const r=JSON.parse(J.fill(vals||{}));out.ok=r.ok.length;if(r.failed.length)out.failed=r.failed;
+const miss=[];for(const k in J.f){const els=J.f[k],e=els[0];if(!els.some(x=>x.required||x.getAttribute('aria-required')==='true'))continue;
+const empty=e.type==='radio'||e.type==='checkbox'?!els.some(x=>x.checked):e.type==='file'?!(e.files&&e.files.length):!e.value;if(empty)miss.push(+k)}
+if(miss.length)out.missing_required=miss;const er=J.errors();if(er.length)out.errors=er;return JSON.stringify(out)};
+J.confirmed=()=>{const t=T(document.body).slice(0,30000);
+const m=t.match(/thank(s| you)[^.!]{0,80}(appl|submi|interest)[^.!]{0,60}|application (has been |was )?(received|submitted|sent|complete)[^.!]{0,60}|we('ve| have) received your application|successfully (applied|submitted)[^.!]{0,40}|your application (is|has been) (in|on its way|complete)/i);
+return JSON.stringify({confirmed:!!m,text:m?m[0].slice(0,160):'',errors:J.errors()})};
 J.tracker=()=>{const seen={},out=[];document.querySelectorAll('a[href*="/jobs/view/"]').forEach(a=>{const id=(a.href.match(/jobs\/view\/(?:[^/]*-)?(\d+)/)||[])[1];if(!id||seen[id])return;seen[id]=1;
 const card=a.closest('li,[data-job-id],div[class*=card]')||a;out.push({id:id,text:T(card).slice(0,160)})});return JSON.stringify(out)};
 return'kit ready'})()`;

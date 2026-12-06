@@ -68,4 +68,12 @@ test("playbooks are short and carry the hard rules", () => {
 test("kit is plain JavaScript with no template literals", () => {
   assert.ok(!KIT.includes("`"));
   new Function(KIT); // parses
+  for (const fn of ["J.run=", "J.confirmed=", "J.errors=", "J.scan=", "J.fill=", "J.attach="]) assert.ok(KIT.includes(fn), `kit is missing ${fn}`);
+});
+
+test("administrator playbook uses one-call fill and text confirmation", () => {
+  const p: any = playbook("administrator", "js");
+  assert.match(p.instructions, /__jamie\.run/);
+  assert.match(p.instructions, /__jamie\.confirmed/);
+  assert.match(p.instructions, /no jamie_admin_resume call/);
 });

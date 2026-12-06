@@ -16,8 +16,8 @@ const RULES = `HARD RULES (never bend)
 - Her brain is visible to her at ${"${BRAIN_URL}"}. Do not fetch the whole brain into chat.`;
 
 const TOKEN_RULES = `TOKEN BUDGET (keeps runs inside usage limits)
-- At most 3 applications per chat. After the 3rd, jamie_write_handoff and tell Vishwa: "Start a new chat and say: continue Jamie". A fresh chat is far cheaper than a long one.
-- Read forms with the kit's scan, not screenshots or full-page reads. Take a screenshot only to confirm a submit or when the kit reports a failure.
+- At most 3 applications per chat. After the 3rd, jamie_write_handoff and tell Vishwa: "Start a new chat and say: continue Jamie". A fresh chat is far cheaper than a long one. Scheduled runs: 3 to 4 applications per subagent instead.
+- Read forms with the kit's scan, not screenshots or full-page reads. Confirm a submit with __jamie.confirmed(). Screenshot only when the kit reports a failure or confirmed is false.
 - Never paste posting text into a tool when the server has it (scout_job_id, or a LinkedIn external_id).
 - Resume: use the link from jamie_admin_resume. Never ask for base64 unless the link cannot be attached or uploaded.
 - Do not narrate each step. Report once per application: company, role, submitted or why not.`;
@@ -26,8 +26,8 @@ const BROWSER: Record<string, string> = {
   js: `BROWSER (client can run JavaScript in the page, e.g. Claude in Chrome's javascript tool)
 1. After the application page loads, run KIT once (from jamie_playbook with include_kit true). It survives in-page steps but not a full page load.
 2. __jamie.scan() returns every field as [{i,label,type,options,required,max}]. Send them to jamie_admin_fill (drop i, keep the rest).
-3. __jamie.fill({i: value}) fills all text, select, radio and checkbox fields in one call. Map each filled label back to its i.
-4. Resume: await __jamie.attach(url, filename) with the jamie_admin_resume link. If it says "download blocked", fall back to the client's own file upload.
+3. await __jamie.run({i: value}, url, filename) attaches the resume and fills all text, select, radio and checkbox fields in one call, and returns only problems. Map each filled label back to its i. If attached says "download blocked", fall back to the client's own file upload.
+4. After Submit: __jamie.confirmed() reads the confirmation from page text.
 5. Comboboxes and anything in "failed": type and pick by hand, then re-scan only if needed.
 6. Multi-page forms (LinkedIn Easy Apply): Next, then scan again.`,
   upload: `BROWSER (client can browse and upload files but cannot run page JavaScript, e.g. ChatGPT agent)
@@ -42,10 +42,10 @@ const PLAYBOOKS: Record<string, string> = {
 1. jamie_admin_start_run (platform). stop -> report reason, end. Keep run_id and worker_token for every call.
 2. LinkedIn picks, once per day or when the queue is empty: open https://www.linkedin.com/jobs-tracker/ (Saved). Get the card list (kit: __jamie.tracker()). Send it to jamie_scout_known. For each NEW job only: jamie_scout_add_job with source linkedin_saved, external_id, url, company, role. Do not send page_text unless the server answers need_page_text (then send only the description).
 3. jamie_admin_queue limit 3.
-4. Per job: jamie_admin_prepare with company, role, url, scout_job_id, run_id, worker_token. No posting text when scout_job_id is set. skip / stop / handoff -> do what it says, next job. If gmail_checked says "not checked", search Gmail once for the company before submitting.
-5. jamie_admin_resume (variant from prepare) -> attach the link (see BROWSER). Only this resume selected.
-6. Scan the whole form -> jamie_admin_fill once with every question. Fill "filled" exactly. Write only needs_writing, from brain facts, in the posting's words. jamie_admin_check until clean.
-7. Submit, confirm the receipt, jamie_admin_done submitted with every answer and its source.
+4. Per job: jamie_admin_prepare with company, role, url, scout_job_id, run_id, worker_token (include_kit true on the first job). No posting text when scout_job_id is set. skip / stop / handoff -> do what it says, next job. If gmail_checked says "not checked", search Gmail once for the company before submitting. prepare returns resume.url: no jamie_admin_resume call.
+5. Scan the whole form -> jamie_admin_fill once with every question. Write only needs_writing, from brain facts, in the posting's words. jamie_admin_check until clean.
+6. One call: await __jamie.run({i: value}, resume.url, resume.filename) with filled plus written answers. Fix only what it returns (failed, missing_required, errors). Only this resume selected.
+7. Submit, then __jamie.confirmed(). jamie_admin_done submitted with every answer, its source and the confirmation text.
 8. Sign-in, account, password, CAPTCHA -> jamie_admin_done handoff. ATS quirk worth keeping -> jamie_add_lesson topic ats:<name>, one or two sentences.
 9. After 3 applications, a stop, or an empty queue: jamie_admin_finish_run, jamie_write_handoff, report.
 If autopilot is off (start_run or prepare says so): batch every written answer for the application into one message, wait for her yes, jamie_save_answer approved true, then submit.`,

@@ -9,6 +9,7 @@ import { loadItems, seedStylist } from "./stylist.js";
 import { buildModel, renderPdf } from "./stylistResume.js";
 import { extractSalary } from "./scoutParse.js";
 import { resumeLink } from "./links.js";
+import { KIT } from "./kit.js";
 import { gmailToken, gmail } from "./entrepreneur.js";
 import {
   pickVariant, salaryFor, resolveStandard, checkAnswer, numberTokens, detectAts, normRole,
@@ -265,7 +266,7 @@ export function registerAdministratorTools(server: McpServer) {
   server.registerTool(
     "jamie_admin_prepare",
     {
-      description: "Administrator: start one application. Code checks duplicates and the daily mass cap, picks the resume, works out salary, opens the application record, and returns the ATS playbook and past lessons. Then call jamie_admin_resume and upload it.",
+      description: "Administrator: start one application. Code checks duplicates and the daily mass cap, picks the resume, works out salary, opens the application record, and returns the ATS playbook, past lessons and a 15-minute resume link (resume.url), so jamie_admin_resume is not needed. include_kit true also returns the browser kit, so jamie_playbook include_kit is not needed.",
       inputSchema: {
         company: z.string(), role: z.string(), url: z.string(),
         scout_job_id: z.number().int().optional(),
@@ -276,6 +277,7 @@ export function registerAdministratorTools(server: McpServer) {
         run_id: z.number().int().optional().describe("From jamie_admin_start_run"),
         worker_token: workerToken,
         force_after_gmail: z.boolean().optional().describe("Only when Vishwa says to apply despite a past confirmation from this company"),
+        include_kit: z.boolean().optional().describe("Return the browser kit too (first application of a session or subagent)"),
       },
     },
     async (a) => transaction(async ({ q, one }) => {
@@ -327,13 +329,14 @@ export function registerAdministratorTools(server: McpServer) {
         application_id: app.id,
         gmail_checked: prior.checked ? { confirmations: 0, outreach: (prior as any).outreach ?? 0 } : "not checked by server: search Gmail yourself before submitting",
         autopilot,
-        resume: { variant: pv.variant, filename: RESUME_FILES[pv.variant], why: pv.why },
+        resume: { variant: pv.variant, filename: RESUME_FILES[pv.variant], why: pv.why, ...(play.handoff ? {} : { url: resumeLink(pv.variant), expires_in_min: 15 }) },
         salary: salaryFor(jd, range),
         ats, upload_resume_to: play.resume, ats_notes: play.notes, lessons: lessons.map((l: any) => l.lesson),
         handoff: play.handoff ?? null,
         next: play.handoff
           ? `Call jamie_admin_done outcome "handoff" with reason "${play.handoff}".`
-          : "jamie_admin_resume (link), attach it, scan the form, then jamie_admin_fill with all questions.",
+          : "Open the form, run the kit, __jamie.scan(), jamie_admin_fill with every question, then await __jamie.run(values, resume.url, resume.filename).",
+        ...(a.include_kit && !play.handoff ? { kit: KIT } : {}),
       });
     })
   );

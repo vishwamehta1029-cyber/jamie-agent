@@ -74,3 +74,16 @@ With three applications per chat, peak context stays near 40,000 tokens and a ba
 | Tool profiles: `/<secret>/mcp/apply`, `scout`, `outreach`, `lab`, `review`, `core` | `src/profiles.ts`, `vercel.json` |
 | Any client name accepted as `platform` | `src/server.ts`, `src/administrator.ts` |
 | ChatGPT bootstrap | `clients/chatgpt.md` |
+
+## Dec 5, 2026: fewer round trips per application
+
+Every tool call re-reads the whole context, so cutting calls matters more than cutting reply size.
+
+| Change | Calls saved per application | File |
+|---|---:|---|
+| `jamie_admin_prepare` returns `resume.url` (no `jamie_admin_resume` call) | 1 | `src/administrator.ts` |
+| `prepare` with `include_kit: true` returns the kit (no second `jamie_playbook` call) | 1 per session | `src/administrator.ts` |
+| `__jamie.run(values, url, filename)`: attach + fill + required-field and error check in one call, returns only problems | 2 to 4 | `src/kit.ts` |
+| `__jamie.confirmed()`: confirmation read from page text, so no confirmation screenshot (~1,500 tokens that stay in context) | 1 | `src/kit.ts` |
+
+Scheduled runs also batch 3 to 4 applications per subagent, run subagents on Sonnet, and refill from `jamie_scout_sweep` before LinkedIn search.
