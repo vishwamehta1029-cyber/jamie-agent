@@ -32,6 +32,10 @@
   ],
   "crons": [
     {
+      "path": "/api/postman",
+      "schedule": "*/10 0-3,17-23 * * *"
+    },
+    {
       "path": "/api/entrepreneur",
       "schedule": "7 16 * * *"
     },
