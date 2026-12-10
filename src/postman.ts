@@ -15,6 +15,7 @@ import { renderResume } from "./administrator.js";
 import { pickVariant, RESUME_FILES, type Variant } from "./adminRules.js";
 import { postmanSettings, postmanHeadroom, claimLimits } from "./postmanLimits.js";
 import { allowedSource, normEmail } from "./postmanCronRules.js";
+import { ingestSavedJobs } from "./intake.js";
 
 const ok = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data) }] });
 const sha = (s: string | Buffer) => createHash("sha256").update(s).digest("hex");
@@ -557,6 +558,21 @@ export async function reconcileDispatch(p: any, mailbox: Mailbox) {
 
 export function registerPostmanTools(server: McpServer) {
   server.registerTool(
+    "jamie_postman_intake",
+    {
+      description:
+        "Postman: queue LinkedIn saved jobs that Vishwa tagged with a 'jamie' note (Saved tab only). Upserts by LinkedIn job id as source linkedin_saved; jobs already known are not added again. Use it for the daily sync; it never sends email.",
+      inputSchema: {
+        jobs: z.array(z.object({
+          job_id: z.string().describe("LinkedIn job id, the number in linkedin.com/jobs/view/<id>"),
+          title: z.string(), company: z.string(), location: z.string().optional(),
+        })).min(1).max(100),
+      },
+    },
+    async ({ jobs }) => ok(await ingestSavedJobs({ source: "linkedin_saved", jobs: jobs.map((j) => ({ ...j, tab: "Saved" })) }))
+  );
+
+  server.registerTool(
     "jamie_postman_queue",
     {
       description: "Postman: jobs Vishwa could pick for outreach (recent submitted applications with no Postman campaign yet), plus open campaigns. Show this when she says to run Postman without naming jobs.",
@@ -782,7 +798,7 @@ export function registerPostmanTools(server: McpServer) {
       for (const ch of cta_changes ?? []) {
         const p = await one("SELECT * FROM postman_people WHERE id = $1 AND campaign_id = $2 AND status = 'picked'", [ch.person_id, campaign_id]);
         if (!p) continue;
-        const r = renderEmail({ first: p.first_name, role: c.role, company: c.company, cta: ch.cta, to: p.email });
+        const r = renderEmail({ first: p.first_name, role: c.role, company: c.company, cta: ch.cta, to: p.email, line: c.personal_line });
         await q("UPDATE postman_people SET cta = $2, html = $3, body = $4, sha256 = $5 WHERE id = $1", [p.id, ch.cta, r.html, r.body, r.sha256]);
       }
       const n = await q("UPDATE postman_people SET status = 'approved', updated_at = now() WHERE campaign_id = $1 AND status = 'picked' RETURNING id", [campaign_id]);

@@ -494,6 +494,8 @@ test("discovery: saved job -> Apollo -> verified people -> review; standing auth
   assert.equal(c.approved_quote, `standing auth #${g.id}`);
   assert.equal(c.personal_line, "The focus on forward deployed engineering in this role stood out to me.");
   assert.equal(c.personal_line_source, "rules");
+  const bodies = (await q("SELECT body FROM postman_people WHERE campaign_id = $1", [c.id])) as any[];
+  assert.ok(bodies.length && bodies.every((x) => x.body.includes(c.personal_line)), "every rendered email carries the campaign's personal line");
   const srcs = (await q("SELECT DISTINCT email_source FROM postman_people WHERE campaign_id = $1", [c.id])) as any[];
   assert.deepEqual(srcs.map((x) => x.email_source), ["apollo"]);
   assert.equal(r.sent, 4);
@@ -556,4 +558,26 @@ test("Apollo: contact history is reused so nobody is contacted twice, and every 
   assert.ok(!emails.includes("avery@acme.com"));
   const lookups = Number((await one("SELECT count(*) n FROM apollo_usage WHERE reason = 'postman: people match (cron)'")).n);
   assert.equal(lookups, matches(), "one apollo_usage row per people/match call");
+});
+
+test("a CTA change at approval keeps the campaign's personal line", opts, async () => {
+  const tools: Record<string, Function> = {};
+  registerPostmanTools({ registerTool: (name: string, _c: any, h: Function) => { tools[name] = h; } } as any);
+  const { c, people } = await seedCampaign({ n: 1 });
+  const line = "The focus on AI agents in this role stood out to me.";
+  await q("UPDATE postman_campaigns SET status = 'review', approved_at = NULL, personal_line = $2 WHERE id = $1", [c.id, line]);
+  await q("UPDATE postman_people SET status = 'picked' WHERE id = $1", [people[0].id]);
+  parse(await tools.jamie_postman_approve({ campaign_id: c.id, vishwa_said: "yes", cta_changes: [{ person_id: people[0].id, cta: "refer" }] }));
+  const p = await one("SELECT body, cta FROM postman_people WHERE id = $1", [people[0].id]);
+  assert.equal(p.cta, "refer");
+  assert.ok(p.body.includes(line));
+});
+
+test("jamie_postman_intake queues tagged saved jobs through the connector and dedupes", opts, async () => {
+  const tools: Record<string, Function> = {};
+  registerPostmanTools({ registerTool: (name: string, _c: any, h: Function) => { tools[name] = h; } } as any);
+  const jobs = [{ job_id: "4498361209", title: "Forward Deploy Engineer", company: "Parasail", location: "San Mateo, CA" }];
+  assert.deepEqual([parse(await tools.jamie_postman_intake({ jobs })).inserted], [1]);
+  assert.deepEqual([parse(await tools.jamie_postman_intake({ jobs })).already_known], [1]);
+  assert.equal((await one("SELECT postman_state FROM jobs WHERE external_id = '4498361209'")).postman_state, "queued");
 });
