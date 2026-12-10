@@ -782,7 +782,7 @@ export function registerPostmanTools(server: McpServer) {
       for (const ch of cta_changes ?? []) {
         const p = await one("SELECT * FROM postman_people WHERE id = $1 AND campaign_id = $2 AND status = 'picked'", [ch.person_id, campaign_id]);
         if (!p) continue;
-        const r = renderEmail({ first: p.first_name, role: c.role, company: c.company, cta: ch.cta, to: p.email });
+        const r = renderEmail({ first: p.first_name, role: c.role, company: c.company, cta: ch.cta, to: p.email, line: c.personal_line });
         await q("UPDATE postman_people SET cta = $2, html = $3, body = $4, sha256 = $5 WHERE id = $1", [p.id, ch.cta, r.html, r.body, r.sha256]);
       }
       const n = await q("UPDATE postman_people SET status = 'approved', updated_at = now() WHERE campaign_id = $1 AND status = 'picked' RETURNING id", [campaign_id]);

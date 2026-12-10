@@ -179,7 +179,8 @@ async function startCampaign(job: any, settings: PostmanSettings, gate: CreditGa
   const pl = await personalLine({ id: job.id, description }, c.id, { ...cfg, dry: false });
   rep.personal_lines[pl.source]++;
   await q("UPDATE postman_campaigns SET personal_line = $2, personal_line_source = $3 WHERE id = $1", [c.id, pl.line, pl.source]);
-  return c;
+  // build() renders from this object, so it must carry the line just saved (it was rendered without it before).
+  return { ...c, personal_line: pl.line, personal_line_source: pl.source };
 }
 
 /** Enrich the strongest candidates until the campaign has its target verified people, credits run out or the list ends. */
