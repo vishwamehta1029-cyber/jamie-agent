@@ -572,3 +572,12 @@ test("a CTA change at approval keeps the campaign's personal line", opts, async 
   assert.equal(p.cta, "refer");
   assert.ok(p.body.includes(line));
 });
+
+test("jamie_postman_intake queues tagged saved jobs through the connector and dedupes", opts, async () => {
+  const tools: Record<string, Function> = {};
+  registerPostmanTools({ registerTool: (name: string, _c: any, h: Function) => { tools[name] = h; } } as any);
+  const jobs = [{ job_id: "4498361209", title: "Forward Deploy Engineer", company: "Parasail", location: "San Mateo, CA" }];
+  assert.deepEqual([parse(await tools.jamie_postman_intake({ jobs })).inserted], [1]);
+  assert.deepEqual([parse(await tools.jamie_postman_intake({ jobs })).already_known], [1]);
+  assert.equal((await one("SELECT postman_state FROM jobs WHERE external_id = '4498361209'")).postman_state, "queued");
+});
