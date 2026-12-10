@@ -8,11 +8,13 @@ import { createHash } from "node:crypto";
 import { promises as dns } from "node:dns";
 import { z } from "zod";
 import { q, one, getSetting, setSetting } from "./db.js";
-import { guardrailStatus, applyPattern, bounceStreakStop, markBounceChecked, recordBounce } from "./server.js";
+import { guardrailStatus, applyPattern, bounceStreakStop, markBounceChecked, recordBounce, DEFER_CODES } from "./server.js";
 import { gmail, gmailToken } from "./entrepreneur.js";
 import { BOUNCE_QUERY, bounceRecipients, buildMime } from "./entrepreneurRules.js";
 import { renderResume } from "./administrator.js";
 import { pickVariant, RESUME_FILES, type Variant } from "./adminRules.js";
+import { postmanSettings, postmanHeadroom, claimLimits } from "./postmanLimits.js";
+import { allowedSource, normEmail } from "./postmanCronRules.js";
 
 const ok = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data) }] });
 const sha = (s: string | Buffer) => createHash("sha256").update(s).digest("hex");
@@ -35,12 +37,14 @@ export const FIXED_SENTENCES = [P_INTRO, P_ABOUT, P_PORTFOLIO, CTA.chat, CTA.ref
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
-export function renderEmail(p: { first: string; role: string; company: string; cta: "chat" | "refer"; to: string }) {
+/** line: optional personalization sentence (cron campaigns only). Without it the output is byte-identical to before. */
+export function renderEmail(p: { first: string; role: string; company: string; cta: "chat" | "refer"; to: string; line?: string | null }) {
   const subject = `${p.role} at ${p.company} | Open to Relocation`;
   const cta = CTA[p.cta];
   const body = [
     `Hi ${p.first},`,
     `I’m reaching out regarding the ${p.role} at ${p.company}.`,
+    ...(p.line ? [p.line] : []),
     P_INTRO,
     P_ABOUT,
     `${P_PORTFOLIO} ${PORTFOLIO}`,
@@ -56,6 +60,7 @@ export function renderEmail(p: { first: string; role: string; company: string; c
     `<div style="font-family:Arial,sans-serif;font-size:14px;line-height:21px;color:#1f2328;">` +
     para(`Hi ${esc(p.first)},`) +
     para(`I’m reaching out regarding the ${esc(p.role)} at ${esc(p.company)}.`) +
+    (p.line ? para(esc(p.line)) : "") +
     para(P_INTRO) +
     para(P_ABOUT) +
     para(`You can explore my projects and demos in my <a href="${PORTFOLIO}" target="_blank">portfolio</a>.`) +
@@ -66,7 +71,13 @@ export function renderEmail(p: { first: string; role: string; company: string; c
   return { subject, body, html, sha256: sha(`${p.to}\n${subject}\n${html}`) };
 }
 
-async function templateDrift(): Promise<string | null> {
+/** Hash of the code template itself (both CTAs, with and without a personalization line). A standing grant is bound to it. */
+export function templateHash(): string {
+  const r = (cta: "chat" | "refer", line: string | null) => renderEmail({ first: "{first}", role: "{role}", company: "{company}", cta, to: "{to}", line });
+  return sha([r("chat", null), r("refer", null), r("chat", "{line}")].map((x) => `${x.subject}\n${x.body}\n${x.html}`).join("\n--\n"));
+}
+
+export async function templateDrift(): Promise<string | null> {
   const t = await one("SELECT id, answer FROM answers WHERE approved AND question ILIKE 'Default job outreach email%' ORDER BY id LIMIT 1");
   if (!t) return "No approved \"Default job outreach email\" in the answer bank.";
   const flat = (s: string) => s.replace(/[’']/g, "'").replace(/\s+/g, " ");
@@ -216,35 +227,90 @@ export async function postmanStatus() {
   };
 }
 
-async function sentTodayAll(): Promise<number> {
-  const r = await one("SELECT count(*)::int n FROM sends WHERE sent_at > now() - interval '24 hours'");
-  return r?.n ?? 0;
-}
+// ---------- I/O seams (tests replace these; production uses the real Gmail, thumbnail and resume) ----------
+
+export type Thumbnail = { mimeType: string; data: Buffer; source: "fresh" | "cache" | "stale_cache" };
+export const postmanIO = {
+  gmailToken: () => gmailToken(),
+  gmail: (token: string, path: string, init: RequestInit = {}) => gmail(token, path, init),
+  fetchThumbnail: async (): Promise<{ status: number; mimeType: string; data: Buffer }> => {
+    const r = await fetch(THUMBNAIL_URL, { signal: AbortSignal.timeout(10000) });
+    return { status: r.status, mimeType: r.headers.get("content-type")?.split(";")[0] ?? "", data: Buffer.from(await r.arrayBuffer()) };
+  },
+  renderResume: (v: Variant) => renderResume(v),
+  sleep: (ms: number) => new Promise<void>((r) => setTimeout(r, ms)),
+  now: () => new Date(),
+  random: () => Math.random(),
+  /** Test hook: runs after the headroom check, right before the atomic claim. */
+  beforeClaim: null as null | (() => Promise<void>),
+};
 
 // ---------- Tools ----------
 
-async function postmanMailbox() {
-  const sender = process.env.GMAIL_SENDER?.trim().toLowerCase();
+export type Mailbox = { sender: string; token: string };
+
+export async function postmanMailbox(): Promise<Mailbox> {
+  const sender = normEmail(process.env.GMAIL_SENDER ?? "");
   if (!sender || !/^[^\s<>@]+@[^\s<>@]+$/.test(sender)) throw new Error("Configure GMAIL_SENDER in Vercel");
-  const token = await gmailToken();
-  const profile = await gmail(token, "profile");
+  const token = await postmanIO.gmailToken();
+  const profile = await postmanIO.gmail(token, "profile");
   if (profile.status !== 200) throw new Error(`Gmail profile check failed (HTTP ${profile.status})`);
   if (profile.json?.emailAddress?.toLowerCase() !== sender) throw new Error("Gmail OAuth is connected to a different mailbox than GMAIL_SENDER");
   return { sender, token };
 }
 
-async function checkPostmanBounces(campaignId: number) {
+const THUMB_TTL_MS = 24 * 3600_000;
+let thumbMemo: { at: number; t: Thumbnail } | null = null;
+
+/** Portfolio thumbnail, cached in memory and in settings for 24h; a failed refresh falls back to the last good copy. */
+export async function getThumbnail(): Promise<Thumbnail> {
+  const now = postmanIO.now().getTime();
+  if (thumbMemo && now - thumbMemo.at < THUMB_TTL_MS) return { ...thumbMemo.t, source: "cache" };
+  const cached = await getSetting<{ mimeType: string; b64: string; fetched_at: string } | null>("postman_thumbnail_cache");
+  const fromCache = (source: Thumbnail["source"]): Thumbnail => ({ mimeType: cached!.mimeType, data: Buffer.from(cached!.b64, "base64"), source });
+  if (cached?.b64 && now - new Date(cached.fetched_at).getTime() < THUMB_TTL_MS) {
+    const t = fromCache("cache");
+    thumbMemo = { at: new Date(cached.fetched_at).getTime(), t };
+    return t;
+  }
+  try {
+    const r = await postmanIO.fetchThumbnail();
+    if (r.status !== 200) throw new Error(`Portfolio thumbnail failed (HTTP ${r.status})`);
+    if (!/^image\/(png|jpeg|gif|webp)$/.test(r.mimeType)) throw new Error("Portfolio thumbnail did not return an image");
+    await setSetting("postman_thumbnail_cache", { mimeType: r.mimeType, b64: r.data.toString("base64"), fetched_at: new Date(now).toISOString() });
+    const t: Thumbnail = { mimeType: r.mimeType, data: r.data, source: "fresh" };
+    thumbMemo = { at: now, t };
+    return t;
+  } catch (error) {
+    if (cached?.b64) return fromCache("stale_cache");
+    throw error;
+  }
+}
+export const resetThumbnailMemo = () => { thumbMemo = null; };
+
+export async function checkPostmanBounces(campaignId: number) {
   const due = await q(`SELECT s.* FROM sends s JOIN postman_people p ON p.send_id = s.id
     WHERE p.campaign_id = $1 AND NOT s.bounced
       AND ((NOT s.checked_1h AND s.sent_at <= now() - interval '1 hour')
         OR (NOT s.checked_24h AND s.sent_at <= now() - interval '24 hours'))`, [campaignId]);
   if (!due.length) return 0;
   const { token } = await postmanMailbox();
+  await checkSendsForBounces(due, token);
+  return due.length;
+}
+
+/**
+ * One Gmail search for delivery failures since the oldest due send, then every due send is marked bounced or checked.
+ * Nothing is marked unless the whole search finished, and each mark is its own committed statement.
+ */
+export async function checkSendsForBounces(due: any[], token: string, keepGoing: () => boolean = () => true) {
+  const gmail = postmanIO.gmail;
   const oldest = Math.floor(Math.min(...due.map((send) => new Date(send.sent_at).getTime())) / 1000);
   const query = encodeURIComponent(`${BOUNCE_QUERY.replace(" newer_than:2d", "")} after:${oldest}`);
   const hits: { addresses: string[]; threadId: string; observedAt: number }[] = [];
   let pageToken = "";
   do {
+    if (!keepGoing()) return { complete: false, bounced: 0, checked: 0 };
     const list = await gmail(token, `messages?maxResults=100&q=${query}&pageToken=${encodeURIComponent(pageToken)}`);
     if (list.status !== 200 || !list.json) throw new Error(`Gmail bounce search failed (HTTP ${list.status})`);
     for (const message of list.json.messages ?? []) {
@@ -255,22 +321,26 @@ async function checkPostmanBounces(campaignId: number) {
     }
     pageToken = list.json.nextPageToken ?? "";
   } while (pageToken);
+  let bounced = 0;
+  let checked = 0;
+  const now = postmanIO.now().getTime();
   for (const send of due) {
     const sentAt = new Date(send.sent_at).getTime();
     const hit = hits.some(({ addresses, threadId, observedAt }) => observedAt >= sentAt &&
       ((send.gmail_thread_id && threadId === send.gmail_thread_id) || addresses.includes(norm(send.to_email))));
-    if (hit) await recordBounce(send.id, "Gmail delivery failure (Postman check)");
+    if (hit) { await recordBounce(send.id, "Gmail delivery failure (Postman check)"); bounced++; }
     else {
       if (!send.checked_1h) await markBounceChecked(send.id, "1h");
-      if (!send.checked_24h && Date.now() - sentAt >= 86_400_000) await markBounceChecked(send.id, "24h");
+      if (!send.checked_24h && now - sentAt >= 86_400_000) await markBounceChecked(send.id, "24h");
+      checked++;
     }
   }
-  return due.length;
+  return { complete: true, bounced, checked };
 }
 
-const postmanMessageId = (id: number, hash: string) => `postman.${id}.${hash}@jamie-mcp.vercel.app`;
+export const postmanMessageId = (id: number, hash: string) => `postman.${id}.${hash}@jamie-mcp.vercel.app`;
 
-async function logPostmanDispatch(campaignId: number, p: { id: number; contact_id: number; email: string; subject: string }, messageId: string, threadId?: string) {
+export async function logPostmanDispatch(campaignId: number, p: { id: number; contact_id: number; email: string; subject: string }, messageId: string, threadId?: string) {
   const logged = await one(`WITH claimed AS (
       SELECT id FROM postman_people WHERE id = $6 AND status = 'dispatching' FOR UPDATE
     ), sent AS (
@@ -288,45 +358,201 @@ async function logPostmanDispatch(campaignId: number, p: { id: number; contact_i
   return { sent: true, person_id: p.id, send_id: logged.id, gmail_message_id: messageId };
 }
 
-async function sendPostmanEmail(c: { id: number; resume_variant: Variant }, p: {
+/** What a run shares across sends: one OAuth token, one thumbnail, rendered resumes, and the limits the claim re-checks. */
+export type SendCtx = {
+  mailbox: Mailbox;
+  thumbnail: Thumbnail;
+  resumes: Map<string, { filename: string; pdf: Buffer }>;
+  limits: ReturnType<typeof claimLimits>;
+};
+
+export async function makeSendCtx(mailbox?: Mailbox, grant?: { id: number; daily_cap: number } | null): Promise<SendCtx> {
+  const [mb, thumbnail, settings] = await Promise.all([mailbox ?? postmanMailbox(), getThumbnail(), postmanSettings()]);
+  return { mailbox: mb, thumbnail, resumes: new Map(), limits: claimLimits(settings, grant) };
+}
+
+export async function sendPostmanEmail(c: { id: number; resume_variant: Variant }, p: {
   id: number; contact_id: number; email: string; subject: string; body: string; html: string; sha256: string;
-}) {
+}, shared?: SendCtx) {
   if (sha(`${p.email}\n${p.subject}\n${p.html}`) !== p.sha256) return ok({ refused: true, reason: "Approved email changed" });
-  const [{ sender, token }, resume, thumbnail] = await Promise.all([
-    postmanMailbox(), renderResume(c.resume_variant), fetch(THUMBNAIL_URL, { signal: AbortSignal.timeout(10000) }),
-  ]);
-  if (!thumbnail.ok) throw new Error(`Portfolio thumbnail failed (HTTP ${thumbnail.status})`);
-  const mimeType = thumbnail.headers.get("content-type")?.split(";")[0] ?? "";
-  if (!/^image\/(png|jpeg|gif|webp)$/.test(mimeType)) throw new Error("Portfolio thumbnail did not return an image");
+  const ctx = shared ?? (await makeSendCtx());
+  let resume = ctx.resumes.get(c.resume_variant);
+  if (!resume) {
+    resume = await postmanIO.renderResume(c.resume_variant);
+    ctx.resumes.set(c.resume_variant, resume);
+  }
+  const { sender, token } = ctx.mailbox;
+  const t = ctx.thumbnail;
   const raw = buildMime({ messageId: postmanMessageId(p.id, p.sha256), from: `Vishwa Mehta <${sender}>`, to: p.email, subject: p.subject, text: p.body, html: p.html,
     attachments: [
-      { filename: THUMBNAIL_FILE.replace(/\.png$/, `.${mimeType.split("/")[1]}`), mimeType, data: Buffer.from(await thumbnail.arrayBuffer()), contentId: "att0" },
+      { filename: THUMBNAIL_FILE.replace(/\.png$/, `.${t.mimeType.split("/")[1]}`), mimeType: t.mimeType, data: t.data, contentId: "att0" },
       { filename: resume.filename, mimeType: "application/pdf", data: resume.pdf },
     ],
   });
   const g = await guardrailStatus(p.contact_id);
-  if (!g.can_send) return ok({ refused: true, reason: g.blocks.join(" ") });
+  if (!g.can_send) return ok({ refused: true, reason: g.blocks.join(" "), deferred: g.block_codes.some((x) => DEFER_CODES.has(x)) });
+  if (postmanIO.beforeClaim) await postmanIO.beforeClaim();
+  // The claim re-checks every daily limit in the same statement, so a send that landed after the caller's headroom
+  // check (Entrepreneur, a chat send) is counted. Only one Postman row can be 'dispatching' (postman_single_dispatch_idx).
+  const L = ctx.limits;
   const claim = await one(`UPDATE postman_people p SET status = 'dispatching', updated_at = now()
     FROM postman_campaigns c
     WHERE p.id = $1 AND c.id = p.campaign_id AND c.status IN ('approved','sending')
       AND p.status = 'approved' AND p.sha256 = $2
       AND NOT EXISTS (SELECT 1 FROM sends s WHERE s.contact_id = p.contact_id OR lower(s.to_email) = lower(p.email))
-    RETURNING p.id`, [p.id, p.sha256]).catch((error) => {
+      AND (SELECT count(*) FROM sends WHERE sent_at > now() - interval '24 hours') < $3
+      AND (SELECT count(*) FROM sends s JOIN postman_people pp ON pp.send_id = s.id WHERE s.sent_at > now() - interval '24 hours') < $4
+      AND ($5::int IS NULL OR (SELECT count(*) FROM sends s JOIN postman_people pp ON pp.send_id = s.id JOIN postman_campaigns cc ON cc.id = pp.campaign_id
+           WHERE cc.standing_auth_id = $5 AND s.sent_at > now() - interval '24 hours') < $6)
+    RETURNING p.id`, [p.id, p.sha256, L.allMax, L.postmanMax, L.grantId, L.grantMax ?? 0]).catch((error) => {
     if (error?.code === "23505") return null;
     throw error;
   });
-  if (!claim) return ok({ wait: true, reason: "A send is in progress or this recipient has already been contacted" });
+  if (!claim) {
+    const h = await postmanHeadroom({ grant: L.grantId ? { id: L.grantId, daily_cap: L.grantMax ?? 0 } : null });
+    if (h.headroom <= 0) return ok({ wait: true, deferred: true, reason: `Daily limit reached at claim time (${h.binding}).` });
+    return ok({ wait: true, reason: "A send is in progress or this recipient has already been contacted" });
+  }
   try {
-    const result = await gmail(token, "messages/send", { method: "POST", body: JSON.stringify({ raw }) });
+    const result = await postmanIO.gmail(token, "messages/send", { method: "POST", body: JSON.stringify({ raw }) });
     if (result.status >= 400 && result.status < 500 && result.status !== 408) {
       await q("UPDATE postman_people SET status = 'approved', updated_at = now() WHERE id = $1 AND status = 'dispatching'", [p.id]);
-      return ok({ refused: true, reason: `Gmail rejected the send (HTTP ${result.status})` });
+      return ok({ refused: true, gmail_status: result.status, reason: `Gmail rejected the send (HTTP ${result.status})` });
     }
-    if (result.status !== 200 || !result.json?.id) throw new Error("Gmail did not confirm acceptance");
+    if (result.status !== 200 || !result.json?.id) throw new Error(`Gmail did not confirm acceptance (HTTP ${result.status})`);
     return ok(await logPostmanDispatch(c.id, p, result.json.id, result.json.threadId));
-  } catch {
+  } catch (error) {
+    console.error("Postman dispatch uncertain", error instanceof Error ? error.message : String(error));
     return ok({ stop: true, person_id: p.id, reason: "Gmail acceptance or logging was uncertain. Check Sent mail before resolving the pending dispatch. Postman will not retry it automatically." });
   }
+}
+
+export type NextOpts = {
+  /** Shared run context (cron). Implies send_via_gmail. */
+  ctx?: SendCtx;
+  /** The cron sweeps bounces for every send at the start of a tick, so it skips the per-campaign check. */
+  skipBounceCheck?: boolean;
+  /** Cron sends only verified addresses (apollo; public when postman_allow_public). */
+  verifiedOnly?: { allowPublic: boolean };
+};
+
+export async function nextPostmanEmail(campaign_id: number, send_via_gmail?: boolean, opts: NextOpts = {}) {
+  const c = await one("SELECT * FROM postman_campaigns WHERE id = $1", [campaign_id]);
+  if (!c) return ok({ refused: true, reason: "no such campaign" });
+  if (!send_via_gmail && (await getSetting<boolean>("postman_require_claimed_send")) === true) {
+    return ok({ refused: true, reason: "postman_require_claimed_send is on: the legacy payload is disabled. Call jamie_postman_next with send_via_gmail: true so the send goes through the atomic claim." });
+  }
+  if (!["approved", "sending"].includes(c.status)) return ok({ stop: true, reason: `campaign is ${c.status}${c.stop_reason ? `: ${c.stop_reason}` : ""}` });
+  const pending = await one("SELECT id FROM postman_people WHERE status = 'dispatching' LIMIT 1");
+  if (pending) return ok({ wait: true, person_id: pending.id, reason: "A Gmail dispatch is pending; use jamie_postman_reconcile if the dispatch was interrupted." });
+  if (send_via_gmail && !opts.skipBounceCheck) await checkPostmanBounces(campaign_id);
+  await syncBounces(campaign_id);
+  const stop = async (why: string, status = "needs_vishwa") => {
+    await q("UPDATE postman_campaigns SET status = $2, stop_reason = $3, updated_at = now() WHERE id = $1", [campaign_id, status, why]);
+    return ok({ stop: true, tell_vishwa: why });
+  };
+
+  // 3 bounces in a row anywhere: stop all outreach (Vishwa, Nov 4 2026).
+  const streak = await bounceStreakStop();
+  if (streak) return stop(streak);
+
+  // Canary bounced: the guessed pattern is probably wrong. Re-guess the rest and send back for approval.
+  const wave1 = (await q("SELECT pp.*, s.checked_1h, s.bounced FROM postman_people pp LEFT JOIN sends s ON s.id = pp.send_id WHERE pp.campaign_id = $1 AND pp.wave = 1 AND pp.email_source = 'guessed'", [campaign_id])) as any[];
+  const canaryBounced = wave1.filter((p) => p.bounced);
+  if (canaryBounced.length && c.domain) {
+    const bad = canaryBounced[0].pattern;
+    await q("UPDATE email_patterns SET pattern = $2, status = 'wrong', updated_at = now() WHERE domain = $1 AND status <> 'confirmed'", [c.domain, bad]);
+    // Retire this canary round so it is not counted again.
+    await q("UPDATE postman_people SET wave = 0 WHERE campaign_id = $1 AND wave = 1 AND status IN ('sent','bounced')", [campaign_id]);
+    const tried = ((await q("SELECT DISTINCT pattern FROM postman_people WHERE campaign_id = $1 AND status = 'bounced' AND pattern IS NOT NULL", [campaign_id])) as any[]).map((r) => r.pattern);
+    const maxPatterns = Number((await getSetting("max_patterns_per_person")) ?? 2);
+    const rest = (await q("SELECT * FROM postman_people WHERE campaign_id = $1 AND status = 'approved' AND email_source = 'guessed' ORDER BY score DESC, id", [campaign_id])) as any[];
+    if (tried.length >= maxPatterns) {
+      await q("UPDATE postman_people SET status = 'picked' WHERE campaign_id = $1 AND status = 'approved' AND email_source = 'guessed'", [campaign_id]);
+      return stop(`${tried.join(" and ")} both bounced at ${c.domain}. ${rest.length} unsent emails are on hold. Vishwa decides: find public evidence of the format, or stop this campaign.`);
+    }
+    const next = COMMON.find((x) => !tried.includes(x))!;
+    const canarySize = Number((await getSetting("postman_canary_size")) ?? 3);
+    let i = 0;
+    for (const p of rest) {
+      const email = applyPattern(next, p.first_name, p.last_name, c.domain);
+      const r = renderEmail({ first: p.first_name, role: c.role, company: c.company, cta: p.cta, to: email });
+      await q("UPDATE postman_people SET status = 'picked', email = $2, pattern = $3, wave = $4, sha256 = $5, html = $6, body = $7, reason = concat_ws('; ', reason, 'address changed after canary bounce') WHERE id = $1",
+        [p.id, email, next, i++ < canarySize ? 1 : 2, r.sha256, r.html, r.body]);
+      await q("UPDATE contacts SET email = $2, email_confidence = 'low', updated_at = now() WHERE id = $1", [p.contact_id, email]);
+    }
+    await q("UPDATE postman_campaigns SET status = 'needs_vishwa', stop_reason = $2, updated_at = now() WHERE id = $1", [campaign_id, `${bad} bounced; ${rest.length} unsent re-guessed as ${next}`]);
+    return ok({ stop: true, tell_vishwa: `${canaryBounced.length} canary email(s) at ${c.company} bounced, so ${bad}@${c.domain} looks wrong. The ${rest.length} unsent addresses were switched to ${next}@${c.domain} (new canary first). Show her jamie_postman_status; on her yes, jamie_postman_approve. Each bounced person still gets one Apollo lookup through the normal bounce flow.` });
+  }
+
+  // Defer, never skip: a daily limit leaves everyone 'approved'.
+  const room = await postmanHeadroom({ grant: opts.ctx?.limits.grantId ? { id: opts.ctx.limits.grantId, daily_cap: opts.ctx.limits.grantMax ?? 0 } : null });
+  if (room.headroom <= 0) return ok({ wait: true, deferred: true, reason: `Daily limit reached: ${room.binding} (${room.window}). Resume when the window frees up.`, headroom: room });
+
+  const last = await one("SELECT max(s.sent_at) t FROM sends s JOIN postman_people pp ON pp.send_id = s.id WHERE pp.campaign_id = $1", [campaign_id]);
+  const gap = Number((await getSetting("postman_min_gap_seconds")) ?? 20);
+  if (last?.t) {
+    const ago = (Date.now() - new Date(last.t).getTime()) / 1000;
+    if (ago < gap) return ok({ wait: true, wait_seconds: Math.ceil(gap - ago), reason: "pacing between sends" });
+  }
+
+  const wave1Clear = wave1.filter((p) => !['skipped', 'dropped'].includes(p.status)).every((p) => p.status === "sent" && p.checked_1h && !p.bounced);
+  const all = (await q(
+    `SELECT * FROM postman_people WHERE campaign_id = $1 AND status = 'approved' AND ($2::boolean OR wave = 1) ORDER BY wave, score DESC, id`,
+    [campaign_id, wave1Clear || !wave1.length]
+  )) as any[];
+  const candidates = opts.verifiedOnly ? all.filter((p) => allowedSource(p.email_source, opts.verifiedOnly!.allowPublic)) : all;
+  if (opts.verifiedOnly && all.length && !candidates.length) {
+    return ok({ wait: true, deferred: true, reason: `${all.length} approved address(es) are not Apollo-verified; the cron never sends them. Send them from chat or drop them.` });
+  }
+  for (const p of candidates) {
+    const g = await guardrailStatus(p.contact_id);
+    if (!g.can_send) {
+      // Cap, limit and pause blocks defer: the person stays approved. Only per-person blocks skip.
+      if (g.block_codes.some((x) => DEFER_CODES.has(x))) return ok({ wait: true, deferred: true, reason: g.blocks.join(" ") });
+      await q("UPDATE postman_people SET status = 'skipped', reason = concat_ws('; ', reason, $2::text) WHERE id = $1 AND status = 'approved'", [p.id, g.blocks.join(" ")]);
+      continue;
+    }
+    if (send_via_gmail || opts.ctx) {
+      const prior = await one("SELECT id FROM sends WHERE contact_id = $1 OR lower(to_email) = lower($2) LIMIT 1", [p.contact_id, p.email]);
+      if (prior) {
+        await q("UPDATE postman_people SET status = 'skipped', reason = 'Already contacted' WHERE id = $1 AND status = 'approved'", [p.id]);
+        continue;
+      }
+      return sendPostmanEmail(c, p, opts.ctx);
+    }
+    const resumeFile = RESUME_FILES[c.resume_variant as Variant];
+    const thumbSha = (await getSetting<string>(`postman_asset:${THUMBNAIL_FILE}`)) ?? "<thumbnail sha256 from jamie_postman_assets>";
+    const resumeSha = (await getSetting<string>(`postman_asset:${resumeFile}`)) ?? "<resume sha256 from jamie_postman_assets>";
+    return ok({
+      person_id: p.id, name: p.name, wave: p.wave, sha256: p.sha256, warnings: g.warnings,
+      gmail_send_message: {
+        to: [p.email], subject: p.subject, htmlBody: p.html, body: p.body,
+        attachments: [
+          { content: `sha256:${thumbSha}:/mnt/user-data/outputs/jamie/${THUMBNAIL_FILE}`, filename: THUMBNAIL_FILE, mimeType: "image/png", inline: true },
+          { content: `sha256:${resumeSha}:/mnt/user-data/outputs/jamie/${resumeFile}`, filename: resumeFile, mimeType: "application/pdf" },
+        ],
+      },
+      rule: "Send exactly this. Thumbnail must stay first (it is cid:att0). Do not edit any text. If the file's sha256 on disk differs, call jamie_postman_assets again.",
+    });
+  }
+  const left = await one("SELECT count(*)::int n FROM postman_people WHERE campaign_id = $1 AND status = 'approved'", [campaign_id]);
+  if (left.n > 0) {
+    const due = wave1.filter((p) => p.status === "sent" && !p.checked_1h).map((p) => p.send_id);
+    return ok({ wait: true, reason: `Wave 2 (${left.n} emails) waits for the canaries' 1 hour bounce check.`, canary_send_ids_to_check: due, how: "After 1 hour: search Gmail for bounces to those addresses, then jamie_mark_bounce_checked or jamie_record_bounce, then call jamie_postman_next again. Start other campaigns meanwhile." });
+  }
+  await q("UPDATE postman_campaigns SET status = 'done', updated_at = now() WHERE id = $1", [campaign_id]);
+  return ok({ done: true, counts: await counts(campaign_id), next: "Bounce checks at 1h and 24h for every send (jamie_start_session lists them)." });
+}
+
+/** Resolve one interrupted dispatch by a unique Sent-mail match on its predictable Message-ID. Never sends or retries. */
+export async function reconcileDispatch(p: any, mailbox: Mailbox) {
+  const query = encodeURIComponent(`in:sent rfc822msgid:${postmanMessageId(p.id, p.sha256)}`);
+  const result = await postmanIO.gmail(mailbox.token, `messages?maxResults=2&q=${query}`);
+  if (result.status !== 200 || !result.json) throw new Error(`Gmail Sent lookup failed (HTTP ${result.status})`);
+  const messages = result.json.messages ?? [];
+  if (messages.length !== 1) return { pending: true, person_id: p.id, matches: messages.length, reason: "Gmail has not returned a unique match. Leave this dispatch on hold." };
+  return logPostmanDispatch(p.campaign_id, p, messages[0].id, messages[0].threadId);
 }
 
 export function registerPostmanTools(server: McpServer) {
@@ -545,9 +771,10 @@ export function registerPostmanTools(server: McpServer) {
         vishwa_said: z.string().min(2).describe("Her approval, quoted"),
         drop_person_ids: z.array(z.number().int()).optional(),
         cta_changes: z.array(z.object({ person_id: z.number().int(), cta: z.enum(["chat", "refer"]) })).optional(),
+        cron_eligible: z.boolean().optional().describe("Only if Vishwa says the scheduled cron may send this approved batch (verified addresses only). Default false"),
       },
     },
-    async ({ campaign_id, vishwa_said, drop_person_ids, cta_changes }) => {
+    async ({ campaign_id, vishwa_said, drop_person_ids, cta_changes, cron_eligible }) => {
       const c = await one("SELECT * FROM postman_campaigns WHERE id = $1", [campaign_id]);
       if (!c) return ok({ refused: true, reason: "no such campaign" });
       if (!["review", "needs_vishwa"].includes(c.status)) return ok({ refused: true, reason: `campaign is ${c.status}; build it first` });
@@ -559,8 +786,8 @@ export function registerPostmanTools(server: McpServer) {
         await q("UPDATE postman_people SET cta = $2, html = $3, body = $4, sha256 = $5 WHERE id = $1", [p.id, ch.cta, r.html, r.body, r.sha256]);
       }
       const n = await q("UPDATE postman_people SET status = 'approved', updated_at = now() WHERE campaign_id = $1 AND status = 'picked' RETURNING id", [campaign_id]);
-      await q("UPDATE postman_campaigns SET status = 'approved', approved_quote = $2, approved_at = now(), stop_reason = NULL, updated_at = now() WHERE id = $1", [campaign_id, vishwa_said]);
-      return ok({ approved: n.length, next: "Call jamie_postman_gmail_check, then call jamie_postman_next with send_via_gmail: true for each approved message." });
+      await q("UPDATE postman_campaigns SET status = 'approved', approved_quote = $2, approved_at = now(), approval_mode = 'manual', cron_eligible = $3, stop_reason = NULL, updated_at = now() WHERE id = $1", [campaign_id, vishwa_said, cron_eligible === true]);
+      return ok({ approved: n.length, cron_eligible: cron_eligible === true, next: "Call jamie_postman_gmail_check, then call jamie_postman_next with send_via_gmail: true for each approved message." });
     }
   );
 
@@ -608,13 +835,7 @@ export function registerPostmanTools(server: McpServer) {
   }, async ({ person_id }) => {
     const p = await one("SELECT * FROM postman_people WHERE id = $1 AND status = 'dispatching'", [person_id]);
     if (!p) return ok({ refused: true, reason: "No pending dispatch for this person" });
-    const { token } = await postmanMailbox();
-    const query = encodeURIComponent(`in:sent rfc822msgid:${postmanMessageId(p.id, p.sha256)}`);
-    const result = await gmail(token, `messages?maxResults=2&q=${query}`);
-    if (result.status !== 200 || !result.json) throw new Error(`Gmail Sent lookup failed (HTTP ${result.status})`);
-    const messages = result.json.messages ?? [];
-    if (messages.length !== 1) return ok({ pending: true, matches: messages.length, reason: "Gmail has not returned a unique match. Leave this dispatch on hold." });
-    return ok(await logPostmanDispatch(p.campaign_id, p, messages[0].id, messages[0].threadId));
+    return ok(await reconcileDispatch(p, await postmanMailbox()));
   });
 
   server.registerTool("jamie_postman_check_bounces", {
@@ -628,104 +849,7 @@ export function registerPostmanTools(server: McpServer) {
       description: "Postman: the next email allowed to go out now, with its exact payload (to, subject, htmlBody, body, attachment order). Code enforces approval, the canary wave, bounce stops, the daily Gmail ceiling, Jamie's guardrails and pacing. Use send_via_gmail to send and log it in code. The default returns the legacy Gmail payload.",
       inputSchema: { campaign_id: z.number().int(), send_via_gmail: z.boolean().optional() },
     },
-    async ({ campaign_id, send_via_gmail }) => {
-      const c = await one("SELECT * FROM postman_campaigns WHERE id = $1", [campaign_id]);
-      if (!c) return ok({ refused: true, reason: "no such campaign" });
-      if (!["approved", "sending"].includes(c.status)) return ok({ stop: true, reason: `campaign is ${c.status}${c.stop_reason ? `: ${c.stop_reason}` : ""}` });
-      const pending = await one("SELECT id FROM postman_people WHERE status = 'dispatching' LIMIT 1");
-      if (pending) return ok({ wait: true, person_id: pending.id, reason: "A Gmail dispatch is pending; use jamie_postman_reconcile if the dispatch was interrupted." });
-      if (send_via_gmail) await checkPostmanBounces(campaign_id);
-      await syncBounces(campaign_id);
-      const stop = async (why: string, status = "needs_vishwa") => {
-        await q("UPDATE postman_campaigns SET status = $2, stop_reason = $3, updated_at = now() WHERE id = $1", [campaign_id, status, why]);
-        return ok({ stop: true, tell_vishwa: why });
-      };
-
-      // 3 bounces in a row anywhere: stop all outreach (Vishwa, Nov 4 2026).
-      const streak = await bounceStreakStop();
-      if (streak) return stop(streak);
-
-      // Canary bounced: the guessed pattern is probably wrong. Re-guess the rest and send back for approval.
-      const wave1 = (await q("SELECT pp.*, s.checked_1h, s.bounced FROM postman_people pp LEFT JOIN sends s ON s.id = pp.send_id WHERE pp.campaign_id = $1 AND pp.wave = 1 AND pp.email_source = 'guessed'", [campaign_id])) as any[];
-      const canaryBounced = wave1.filter((p) => p.bounced);
-      if (canaryBounced.length && c.domain) {
-        const bad = canaryBounced[0].pattern;
-        await q("UPDATE email_patterns SET pattern = $2, status = 'wrong', updated_at = now() WHERE domain = $1 AND status <> 'confirmed'", [c.domain, bad]);
-        // Retire this canary round so it is not counted again.
-        await q("UPDATE postman_people SET wave = 0 WHERE campaign_id = $1 AND wave = 1 AND status IN ('sent','bounced')", [campaign_id]);
-        const tried = ((await q("SELECT DISTINCT pattern FROM postman_people WHERE campaign_id = $1 AND status = 'bounced' AND pattern IS NOT NULL", [campaign_id])) as any[]).map((r) => r.pattern);
-        const maxPatterns = Number((await getSetting("max_patterns_per_person")) ?? 2);
-        const rest = (await q("SELECT * FROM postman_people WHERE campaign_id = $1 AND status = 'approved' AND email_source = 'guessed' ORDER BY score DESC, id", [campaign_id])) as any[];
-        if (tried.length >= maxPatterns) {
-          await q("UPDATE postman_people SET status = 'picked' WHERE campaign_id = $1 AND status = 'approved' AND email_source = 'guessed'", [campaign_id]);
-          return stop(`${tried.join(" and ")} both bounced at ${c.domain}. ${rest.length} unsent emails are on hold. Vishwa decides: find public evidence of the format, or stop this campaign.`);
-        }
-        const next = COMMON.find((x) => !tried.includes(x))!;
-        const canarySize = Number((await getSetting("postman_canary_size")) ?? 3);
-        let i = 0;
-        for (const p of rest) {
-          const email = applyPattern(next, p.first_name, p.last_name, c.domain);
-          const r = renderEmail({ first: p.first_name, role: c.role, company: c.company, cta: p.cta, to: email });
-          await q("UPDATE postman_people SET status = 'picked', email = $2, pattern = $3, wave = $4, sha256 = $5, html = $6, body = $7, reason = concat_ws('; ', reason, 'address changed after canary bounce') WHERE id = $1",
-            [p.id, email, next, i++ < canarySize ? 1 : 2, r.sha256, r.html, r.body]);
-          await q("UPDATE contacts SET email = $2, email_confidence = 'low', updated_at = now() WHERE id = $1", [p.contact_id, email]);
-        }
-        await q("UPDATE postman_campaigns SET status = 'needs_vishwa', stop_reason = $2, updated_at = now() WHERE id = $1", [campaign_id, `${bad} bounced; ${rest.length} unsent re-guessed as ${next}`]);
-        return ok({ stop: true, tell_vishwa: `${canaryBounced.length} canary email(s) at ${c.company} bounced, so ${bad}@${c.domain} looks wrong. The ${rest.length} unsent addresses were switched to ${next}@${c.domain} (new canary first). Show her jamie_postman_status; on her yes, jamie_postman_approve. Each bounced person still gets one Apollo lookup through the normal bounce flow.` });
-      }
-
-      const ceiling = Number((await getSetting("postman_gmail_daily_ceiling")) ?? 450);
-      if ((await sentTodayAll()) >= ceiling) return ok({ wait: true, reason: `${ceiling} emails in the last 24 hours (Gmail personal accounts lock at about 500). Resume tomorrow.` });
-
-      const last = await one("SELECT max(s.sent_at) t FROM sends s JOIN postman_people pp ON pp.send_id = s.id WHERE pp.campaign_id = $1", [campaign_id]);
-      const gap = Number((await getSetting("postman_min_gap_seconds")) ?? 20);
-      if (last?.t) {
-        const ago = (Date.now() - new Date(last.t).getTime()) / 1000;
-        if (ago < gap) return ok({ wait: true, wait_seconds: Math.ceil(gap - ago), reason: "pacing between sends" });
-      }
-
-      const wave1Clear = wave1.filter((p) => !['skipped', 'dropped'].includes(p.status)).every((p) => p.status === "sent" && p.checked_1h && !p.bounced);
-      const candidates = (await q(
-        `SELECT * FROM postman_people WHERE campaign_id = $1 AND status = 'approved' AND ($2::boolean OR wave = 1) ORDER BY wave, score DESC, id`,
-        [campaign_id, wave1Clear || !wave1.length]
-      )) as any[];
-      for (const p of candidates) {
-        const g = await guardrailStatus(p.contact_id);
-        if (!g.can_send) {
-          await q("UPDATE postman_people SET status = 'skipped', reason = concat_ws('; ', reason, $2::text) WHERE id = $1", [p.id, g.blocks.join(" ")]);
-          continue;
-        }
-        if (send_via_gmail) {
-          const prior = await one("SELECT id FROM sends WHERE contact_id = $1 OR lower(to_email) = lower($2) LIMIT 1", [p.contact_id, p.email]);
-          if (prior) {
-            await q("UPDATE postman_people SET status = 'skipped', reason = 'Already contacted' WHERE id = $1 AND status = 'approved'", [p.id]);
-            continue;
-          }
-          return sendPostmanEmail(c, p);
-        }
-        const resumeFile = RESUME_FILES[c.resume_variant as Variant];
-        const thumbSha = (await getSetting<string>(`postman_asset:${THUMBNAIL_FILE}`)) ?? "<thumbnail sha256 from jamie_postman_assets>";
-        const resumeSha = (await getSetting<string>(`postman_asset:${resumeFile}`)) ?? "<resume sha256 from jamie_postman_assets>";
-        return ok({
-          person_id: p.id, name: p.name, wave: p.wave, sha256: p.sha256, warnings: g.warnings,
-          gmail_send_message: {
-            to: [p.email], subject: p.subject, htmlBody: p.html, body: p.body,
-            attachments: [
-              { content: `sha256:${thumbSha}:/mnt/user-data/outputs/jamie/${THUMBNAIL_FILE}`, filename: THUMBNAIL_FILE, mimeType: "image/png", inline: true },
-              { content: `sha256:${resumeSha}:/mnt/user-data/outputs/jamie/${resumeFile}`, filename: resumeFile, mimeType: "application/pdf" },
-            ],
-          },
-          rule: "Send exactly this. Thumbnail must stay first (it is cid:att0). Do not edit any text. If the file's sha256 on disk differs, call jamie_postman_assets again.",
-        });
-      }
-      const left = await one("SELECT count(*)::int n FROM postman_people WHERE campaign_id = $1 AND status = 'approved'", [campaign_id]);
-      if (left.n > 0) {
-        const due = wave1.filter((p) => p.status === "sent" && !p.checked_1h).map((p) => p.send_id);
-        return ok({ wait: true, reason: `Wave 2 (${left.n} emails) waits for the canaries' 1 hour bounce check.`, canary_send_ids_to_check: due, how: "After 1 hour: search Gmail for bounces to those addresses, then jamie_mark_bounce_checked or jamie_record_bounce, then call jamie_postman_next again. Start other campaigns meanwhile." });
-      }
-      await q("UPDATE postman_campaigns SET status = 'done', updated_at = now() WHERE id = $1", [campaign_id]);
-      return ok({ done: true, counts: await counts(campaign_id), next: "Bounce checks at 1h and 24h for every send (jamie_start_session lists them)." });
-    }
+    async ({ campaign_id, send_via_gmail }) => nextPostmanEmail(campaign_id, send_via_gmail)
   );
 
   server.registerTool(
@@ -735,6 +859,9 @@ export function registerPostmanTools(server: McpServer) {
       inputSchema: { person_id: z.number().int(), sha256: z.string(), gmail_message_id: z.string(), gmail_thread_id: z.string().optional() },
     },
     async ({ person_id, sha256, gmail_message_id, gmail_thread_id }) => {
+      if ((await getSetting<boolean>("postman_require_claimed_send")) === true) {
+        return ok({ refused: true, reason: "postman_require_claimed_send is on: sends are logged by jamie_postman_next with send_via_gmail: true, not here." });
+      }
       const p = await one("SELECT * FROM postman_people WHERE id = $1", [person_id]);
       if (!p) return ok({ refused: true, reason: "no such person" });
       if (p.status !== "approved") return ok({ refused: true, reason: `person is ${p.status}, not approved to send` });

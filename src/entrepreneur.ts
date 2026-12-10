@@ -246,19 +246,25 @@ async function apolloCreditsToday(): Promise<number> {
   return Number(r?.n ?? 0);
 }
 
-/** Apollo People Match. Returns the email only when Apollo says it is verified. Throws on auth, plan or rate errors. */
-async function apolloMatch(f: any): Promise<{ email: string | null; status: string | null; found: boolean }> {
+/**
+ * Apollo People Match. Returns the email only when Apollo says it is verified. Throws on auth, plan or rate errors.
+ * Postman passes f.apollo_id (the Apollo person id from people search) and gets the matched person back for name and location.
+ */
+export async function apolloMatch(f: any): Promise<{ email: string | null; status: string | null; found: boolean; person: any }> {
   const r = await fetchText("https://api.apollo.io/api/v1/people/match", 20000, {
     method: "POST",
     headers: { "content-type": "application/json", "cache-control": "no-cache", "x-api-key": process.env.APOLLO_API_KEY! },
-    body: JSON.stringify({ first_name: f.first_name, last_name: f.last_name, name: f.name, domain: f.domain, organization_name: f.company_name, reveal_personal_emails: false }),
+    body: JSON.stringify({ id: f.apollo_id, first_name: f.first_name, last_name: f.last_name, name: f.name, domain: f.domain, organization_name: f.company_name, reveal_personal_emails: false }),
   });
   if (r.status !== 200) throw new Error(`Apollo people/match HTTP ${r.status}`);
   const p = JSON.parse(r.text)?.person ?? null;
   const status = p?.email_status ?? null;
   const email = p?.email && status === "verified" && !/email_not_unlocked|domain\.com$/i.test(p.email) ? String(p.email).toLowerCase() : null;
-  return { email, status, found: !!p };
+  return { email, status, found: !!p, person: p };
 }
+
+/** Shared HTTP helper (timeouts, never throws on network errors). */
+export { fetchText };
 
 async function finishEmail(f: any, email: string, source: "public" | "apollo", st: Stats): Promise<void> {
   try {
@@ -309,7 +315,7 @@ async function lookupEmails(cfg: Cfg, dry: boolean, b: Budget, st: Stats) {
     if (!apolloOff && (await apolloCreditsToday()) >= cfg.apolloDailyCredits) apolloOff = `Apollo daily credit budget reached (${cfg.apolloDailyCredits})`;
     if (apolloOff) continue; // stays pending; retried when Apollo is available
     const contact = await ensureContact(f);
-    let m: { email: string | null; status: string | null; found: boolean };
+    let m: { email: string | null; status: string | null; found: boolean; person: any };
     try {
       st.apollo_calls++;
       m = await apolloMatch(f);

@@ -32,6 +32,162 @@
   ],
   "crons": [
     {
+      "path": "/api/postman",
+      "schedule": "2 16 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "22 16 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "42 16 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "2 17 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "22 17 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "42 17 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "2 18 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "22 18 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "42 18 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "2 19 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "22 19 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "42 19 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "2 20 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "22 20 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "42 20 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "2 21 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "22 21 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "42 21 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "2 22 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "22 22 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "42 22 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "2 23 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "22 23 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "42 23 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "2 0 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "22 0 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "42 0 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "2 1 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "22 1 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "42 1 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "2 2 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "22 2 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "42 2 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "2 3 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "22 3 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "42 3 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "2 4 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "22 4 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "42 4 * * *"
+    },
+    {
       "path": "/api/entrepreneur",
       "schedule": "7 16 * * *"
     },
