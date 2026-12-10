@@ -459,12 +459,14 @@ test("intake: upsert by LinkedIn job id, re-sync dedupes, application status unt
 });
 
 const NAMES = ["Avery Stone", "Blake Rivers", "Casey Moore", "Drew Hale", "Emery Quinn", "Finley Park", "Gray Ellis", "Harper Vance", "Indy Cole", "Jules Marsh"];
-function apolloRoutes(o: { people: number; verified?: (i: number) => boolean }) {
+const searchBodies: any[] = [];
+function apolloRoutes(o: { people: number; verified?: (i: number) => boolean; employees?: number }) {
   let match = 0;
+  searchBodies.length = 0;
   routes.push(
     { match: /linkedin\.com\/jobs-guest/, reply: () => ({ status: 200, body: "<html><body>" + "We need a Forward Deployed Engineer to ship AI agents for customers. ".repeat(5) + "</body></html>" }) },
-    { match: /mixed_companies\/search/, reply: () => ({ status: 200, body: { organizations: [{ id: "org1", name: "Acme", primary_domain: "acme.com" }] } }) },
-    { match: /mixed_people\/api_search/, reply: () => ({ status: 200, body: { people: Array.from({ length: o.people }, (_, i) => ({ id: `ap${i}`, first_name: `F${i}`, last_name_obfuscated: "x***", title: i % 2 ? "Technical Recruiter" : "Forward Deployed Engineer", country: "United States", city: "Seattle", state: "Washington" })) } }) },
+    { match: /mixed_companies\/search/, reply: () => ({ status: 200, body: { organizations: [{ id: "org1", name: "Acme", primary_domain: "acme.com", estimated_num_employees: o.employees }] } }) },
+    { match: /mixed_people\/api_search/, reply: (_u, init) => { searchBodies.push(JSON.parse(init.body)); return ({ status: 200, body: { people: Array.from({ length: o.people }, (_, i) => ({ id: `ap${i}`, first_name: `F${i}`, last_name_obfuscated: "x***", title: i % 2 ? "Technical Recruiter" : "Forward Deployed Engineer", country: "United States", city: "Seattle", state: "Washington" })) } }); } },
     { match: /people\/match/, reply: (_u, init) => {
       const id = JSON.parse(init.body).id;
       const i = Number(String(id).slice(2));
@@ -580,4 +582,25 @@ test("jamie_postman_intake queues tagged saved jobs through the connector and de
   assert.deepEqual([parse(await tools.jamie_postman_intake({ jobs })).inserted], [1]);
   assert.deepEqual([parse(await tools.jamie_postman_intake({ jobs })).already_known], [1]);
   assert.equal((await one("SELECT postman_state FROM jobs WHERE external_id = '4498361209'")).postman_state, "queued");
+});
+
+test("small companies are searched without a title filter and capped at postman_small_company_people", opts, async () => {
+  process.env.APOLLO_API_KEY = "test";
+  await ingestSavedJobs({ jobs: [{ job_id: "4012345678", title: "Forward Deploy Engineer", company: "Acme" }] });
+  apolloRoutes({ people: 10, employees: 58 });
+  await setSetting("postman_small_company_people", 3);
+  await discover({ budget: { has: () => true }, dry: false, openaiKey: false, model: "m" });
+  assert.equal(searchBodies[0].person_titles, undefined, "no title filter for a 58-person company");
+  const c = await one("SELECT target FROM postman_campaigns WHERE created_by = 'cron'");
+  assert.equal(c.target, 3);
+  assert.equal(Number((await one("SELECT count(*) n FROM postman_people")).n), 3);
+});
+
+test("large or unknown-size companies keep the title filter, including startup titles", opts, async () => {
+  process.env.APOLLO_API_KEY = "test";
+  await ingestSavedJobs({ jobs: [{ job_id: "4012345678", title: "Forward Deployed Engineer", company: "Acme" }] });
+  apolloRoutes({ people: 4, employees: 5000 });
+  await discover({ budget: { has: () => true }, dry: false, openaiKey: false, model: "m" });
+  assert.ok(searchBodies[0].person_titles.includes("Member of Technical Staff"));
+  assert.equal((await one("SELECT target FROM postman_campaigns WHERE created_by = 'cron'")).target, 20);
 });

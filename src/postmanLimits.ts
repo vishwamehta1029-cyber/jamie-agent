@@ -14,6 +14,8 @@ export const SETTING_DEFAULTS = {
   postman_cron_window_start_hour: 10,
   postman_cron_window_end_hour: 20,
   postman_cron_defer_flag_ticks: 6,
+  postman_small_company_employees: 200,
+  postman_small_company_people: 10,
   // Existing settings the cron reads (defaults as seeded in schema.ts).
   daily_send_limit: 250,
   postman_gmail_daily_ceiling: 450,
