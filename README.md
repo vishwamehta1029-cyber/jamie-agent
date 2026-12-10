@@ -29,6 +29,11 @@ Jamie is my personal agent. Think of him as a second brain that does the work fo
 | [`agents/administrator.md`](agents/administrator.md) | Administrator agent spec |
 | [`src/postman.ts`](src/postman.ts) | Postman: 10 tools that send outreach for selected jobs to 25 relevant people per company (ranking, emails, canary wave and bounce stops in code) |
 | [`agents/postman.md`](agents/postman.md) | Postman agent spec |
+| [`src/postmanCron.ts`](src/postmanCron.ts), [`api/postman.ts`](api/postman.ts) | Postman cron: daily unattended outreach for LinkedIn saved jobs (ships off; see [`docs/postman-cron-runbook.md`](docs/postman-cron-runbook.md)) |
+| [`src/postmanDiscovery.ts`](src/postmanDiscovery.ts) | Postman discovery in code: Apollo company, people search, verified enrichment, personalization line, standing-auth approval |
+| [`src/postmanCronRules.ts`](src/postmanCronRules.ts), [`src/postmanLimits.ts`](src/postmanLimits.ts) | Pacific window, the one headroom function and limit precedence, grant checks, validators |
+| [`api/intake.ts`](api/intake.ts), [`docs/linkedin-saved-sync.js`](docs/linkedin-saved-sync.js) | Sync Saved Jobs: browser snippet posts LinkedIn saved jobs to Jamie |
+| [`scripts/grant.ts`](scripts/grant.ts) | `npm run grant:activate / grant:revoke / grant:unsuspend / grant:status` (local only) |
 | [`src/entrepreneur.ts`](src/entrepreneur.ts) | Entrepreneur: a daily cron that emails founders of US YC agent startups for a coffee chat, code end to end (2 status tools) |
 | [`src/entrepreneurRules.ts`](src/entrepreneurRules.ts) | Entrepreneur's rules as plain code: YC filters, founder parsing, why line checks, template filling, Gmail MIME |
 | [`api/entrepreneur.ts`](api/entrepreneur.ts) | The cron endpoint, protected by `CRON_SECRET` |

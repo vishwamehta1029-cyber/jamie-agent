@@ -464,4 +464,96 @@ CREATE TABLE IF NOT EXISTS ent_runs (
 INSERT INTO settings (key, value) VALUES ('entrepreneur_enabled', 'false') ON CONFLICT (key) DO NOTHING;
 INSERT INTO settings (key, value) VALUES ('entrepreneur_dry_run', 'false') ON CONFLICT (key) DO NOTHING;
 INSERT INTO settings (key, value) VALUES ('entrepreneur_lock', '{"until": "1970-01-01T00:00:00Z"}') ON CONFLICT (key) DO NOTHING;
+
+-- Postman cron (Dec 2026): unattended daily outreach for LinkedIn saved jobs. Everything ships OFF.
+ALTER TABLE postman_campaigns ADD COLUMN IF NOT EXISTS job_id INT REFERENCES jobs(id);
+ALTER TABLE postman_campaigns ADD COLUMN IF NOT EXISTS cron_eligible BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE postman_campaigns ADD COLUMN IF NOT EXISTS approval_mode TEXT NOT NULL DEFAULT 'manual';
+ALTER TABLE postman_campaigns ADD COLUMN IF NOT EXISTS standing_auth_id INT;
+ALTER TABLE postman_campaigns ADD COLUMN IF NOT EXISTS created_by TEXT NOT NULL DEFAULT 'chat';
+ALTER TABLE postman_campaigns ADD COLUMN IF NOT EXISTS apollo_org_id TEXT;
+ALTER TABLE postman_campaigns ADD COLUMN IF NOT EXISTS personal_line TEXT;
+ALTER TABLE postman_campaigns ADD COLUMN IF NOT EXISTS personal_line_source TEXT;
+ALTER TABLE postman_campaigns ADD COLUMN IF NOT EXISTS deferred_ticks INT NOT NULL DEFAULT 0;
+ALTER TABLE postman_campaigns ADD COLUMN IF NOT EXISTS last_deferred_reason TEXT;
+ALTER TABLE postman_people ADD COLUMN IF NOT EXISTS apollo_person_id TEXT;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS postman_state TEXT;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS postman_note TEXT;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS saved_seen_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS jobs_postman_state_idx ON jobs (postman_state, found_at) WHERE postman_state IS NOT NULL;
+CREATE TABLE IF NOT EXISTS postman_standing_auth (
+  id SERIAL PRIMARY KEY,
+  template_hash TEXT NOT NULL,
+  allowed_resume_variants TEXT[] NOT NULL,
+  daily_cap INT NOT NULL,
+  per_company_cap INT NOT NULL DEFAULT 20,
+  starts_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  revoked BOOLEAN NOT NULL DEFAULT FALSE,
+  bound_sender TEXT NOT NULL,
+  suspended_reason TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CHECK (expires_at > starts_at AND expires_at <= starts_at + interval '30 days'),
+  CHECK (daily_cap > 0 AND per_company_cap > 0)
+);
+CREATE TABLE IF NOT EXISTS postman_apollo_candidates (
+  id SERIAL PRIMARY KEY,
+  campaign_id INT NOT NULL REFERENCES postman_campaigns(id),
+  apollo_person_id TEXT NOT NULL,
+  title TEXT,
+  location TEXT,
+  bucket TEXT NOT NULL,
+  score NUMERIC NOT NULL,
+  cta TEXT NOT NULL,
+  why TEXT,
+  rank INT NOT NULL,
+  result TEXT,
+  enriched_at TIMESTAMPTZ,
+  UNIQUE (campaign_id, apollo_person_id)
+);
+CREATE TABLE IF NOT EXISTS postman_orgs (
+  company_key TEXT PRIMARY KEY,
+  apollo_org_id TEXT,
+  name TEXT,
+  domain TEXT,
+  resolved_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS postman_notifications (
+  id SERIAL PRIMARY KEY,
+  kind TEXT NOT NULL,
+  key TEXT NOT NULL UNIQUE,
+  subject TEXT NOT NULL,
+  gmail_message_id TEXT,
+  error TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS postman_model_usage (
+  id SERIAL PRIMARY KEY,
+  campaign_id INT,
+  job_id INT,
+  model TEXT NOT NULL,
+  input_tokens INT,
+  output_tokens INT,
+  outcome TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS postman_cron_runs (
+  id SERIAL PRIMARY KEY,
+  mode TEXT NOT NULL,
+  started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  finished_at TIMESTAMPTZ,
+  report JSONB,
+  error TEXT
+);
+INSERT INTO settings (key, value) VALUES ('postman_cron_enabled', 'false') ON CONFLICT (key) DO NOTHING;
+INSERT INTO settings (key, value) VALUES ('postman_cron_daily_cap', '400') ON CONFLICT (key) DO NOTHING;
+INSERT INTO settings (key, value) VALUES ('postman_allow_public', 'false') ON CONFLICT (key) DO NOTHING;
+INSERT INTO settings (key, value) VALUES ('postman_require_claimed_send', 'false') ON CONFLICT (key) DO NOTHING;
+INSERT INTO settings (key, value) VALUES ('postman_apollo_daily_credits', '150') ON CONFLICT (key) DO NOTHING;
+INSERT INTO settings (key, value) VALUES ('postman_cron_companies_per_day', '20') ON CONFLICT (key) DO NOTHING;
+INSERT INTO settings (key, value) VALUES ('postman_cron_people_per_campaign', '20') ON CONFLICT (key) DO NOTHING;
+INSERT INTO settings (key, value) VALUES ('postman_cron_window_start_hour', '10') ON CONFLICT (key) DO NOTHING;
+INSERT INTO settings (key, value) VALUES ('postman_cron_window_end_hour', '20') ON CONFLICT (key) DO NOTHING;
+INSERT INTO settings (key, value) VALUES ('postman_cron_defer_flag_ticks', '6') ON CONFLICT (key) DO NOTHING;
+INSERT INTO settings (key, value) VALUES ('postman_cron_lock', '{"until": "1970-01-01T00:00:00Z"}') ON CONFLICT (key) DO NOTHING;
 `;

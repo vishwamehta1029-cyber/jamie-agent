@@ -39,6 +39,10 @@ export async function massAppsToday() {
   return { mass_apps_today: n, cap, remaining: Math.max(0, cap - n), can_apply_mass: n < cap };
 }
 
+/** Global limits defer (the person stays approved); the rest are about this one person and skip them. */
+export type GuardrailCode = "daily_limit" | "paused" | "company_bounce_cap" | "no_contact" | "no_email" | "no_mx" | "dead_end";
+export const DEFER_CODES: ReadonlySet<GuardrailCode> = new Set(["daily_limit", "paused", "company_bounce_cap"]);
+
 export async function guardrailStatus(contactId?: number) {
   const [companyCap, dailyLimit, paused] = await Promise.all([
     getSetting<number>("company_bounce_cap"),
@@ -54,21 +58,24 @@ export async function guardrailStatus(contactId?: number) {
 
   const blocks: string[] = [];
   const warnings: string[] = [];
-  if (sentToday >= dailyLimit) blocks.push(`Daily send limit reached (${sentToday}/${dailyLimit}).`);
+  // Machine-readable twin of blocks, so callers can tell a global limit (defer) from a per-person block (skip).
+  const codes: GuardrailCode[] = [];
+  const block = (code: GuardrailCode, text: string) => { codes.push(code); blocks.push(text); };
+  if (sentToday >= dailyLimit) block("daily_limit", `Daily send limit reached (${sentToday}/${dailyLimit}).`);
 
   let contact: any = null;
   if (contactId) {
     contact = await one("SELECT * FROM contacts WHERE id = $1", [contactId]);
-    if (!contact) blocks.push(`Contact ${contactId} not found.`);
+    if (!contact) block("no_contact", `Contact ${contactId} not found.`);
   }
 
   const guessed = contact ? contact.email_source === "guessed" : true;
   if (guessed && paused) {
-    blocks.push("Guessed sends are paused by Vishwa. She must resume with jamie_update_settings.");
+    block("paused", "Guessed sends are paused by Vishwa. She must resume with jamie_update_settings.");
   }
 
   if (contact) {
-    if (!contact.email) blocks.push("Contact has no email yet.");
+    if (!contact.email) block("no_email", "Contact has no email yet.");
     const companyBounces = Number(
       (await one<{ n: string }>(
         `SELECT count(*) n FROM sends s JOIN contacts c ON c.id = s.contact_id
@@ -77,22 +84,24 @@ export async function guardrailStatus(contactId?: number) {
       ))!.n
     );
     if (guessed && companyBounces >= companyCap) {
-      blocks.push(
+      block(
+        "company_bounce_cap",
         `${companyBounces} bounces at ${contact.company} (cap ${companyCap}). The pattern is likely wrong; stop guessing here and ask Vishwa.`
       );
     }
     if (contact.domain) {
       const p = await one("SELECT * FROM email_patterns WHERE domain = $1", [norm(contact.domain)]);
-      if (p?.accepts_mail === false) blocks.push(`${contact.domain} does not accept mail (no MX records).`);
+      if (p?.accepts_mail === false) block("no_mx", `${contact.domain} does not accept mail (no MX records).`);
       if (p?.catch_all) warnings.push(`${contact.domain} is catch-all: guessed address is LOW confidence. Tell Vishwa in the draft.`);
       if (guessed && p?.status !== "confirmed") warnings.push("Email pattern not yet confirmed for this domain.");
     }
-    if (contact.status === "dead_end") blocks.push("Contact is marked dead_end.");
+    if (contact.status === "dead_end") block("dead_end", "Contact is marked dead_end.");
   }
 
   return {
     can_send: blocks.length === 0,
     blocks,
+    block_codes: codes,
     warnings,
     reminder: "Even when can_send is true, Vishwa must approve this exact email before it is sent.",
     counters: { sent_today: sentToday, daily_limit: dailyLimit, bounce_rate: rate, paused, mass_apps: await massAppsToday() },
@@ -842,6 +851,7 @@ export function buildServer(profile = "all") {
         admin_max_failure_streak: z.number().int().min(1).max(10).optional().describe("Failed applications in a row before autopilot pauses itself"),
         entrepreneur_enabled: z.boolean().optional().describe("Entrepreneur kill switch. false (default) = the daily cron does nothing; true = it discovers, looks up and sends"),
         entrepreneur_dry_run: z.boolean().optional().describe("Entrepreneur builds everything but sends nothing and spends no Apollo credits"),
+        postman_cron_enabled: z.boolean().optional().describe("Postman cron stop switch. false (default) = every scheduled tick does nothing. Sending also needs POSTMAN_CRON_MODE=send in Vercel"),
       },
     },
     async (s) => {

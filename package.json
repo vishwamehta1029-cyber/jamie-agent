@@ -8,7 +8,11 @@
   },
   "scripts": {
     "test": "node --import ./test/register.mjs --test test/*.test.ts",
-    "typecheck": "npx -y -p typescript@5.6.3 tsc --noEmit -p ."
+    "typecheck": "npx -y -p typescript@5.6.3 tsc --noEmit -p .",
+    "grant:activate": "node --import ./test/register.mjs scripts/grant.ts activate",
+    "grant:revoke": "node --import ./test/register.mjs scripts/grant.ts revoke",
+    "grant:unsuspend": "node --import ./test/register.mjs scripts/grant.ts unsuspend",
+    "grant:status": "node --import ./test/register.mjs scripts/grant.ts status"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",

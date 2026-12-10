@@ -1,9 +1,14 @@
 import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { runPostmanCron } from "../src/postman.js";
+import { runPostmanCron } from "../src/postmanCron.js";
+import { MAX_DURATION_S } from "../src/postmanCronRules.js";
 
-export const config = { maxDuration: 60 };
+// 300s is the Hobby maximum. POSTMAN_TIME_BUDGET_MS (default 210s, max 240s) plus one worst-case send stays inside it.
+export const config = { maxDuration: 300 };
+if (config.maxDuration !== MAX_DURATION_S) throw new Error("api/postman.ts maxDuration must equal MAX_DURATION_S");
 
+// Vercel Cron calls this with "Authorization: Bearer <CRON_SECRET>". POSTMAN_CRON_MODE (disabled | dry-run | send,
+// default disabled) and the postman_cron_enabled setting are both checked inside runPostmanCron on every tick.
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -19,16 +24,13 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     res.setHeader("Allow", "GET");
     return res.end(JSON.stringify({ error: "method_not_allowed" }));
   }
-
-  const mode = process.env.POSTMAN_CRON_MODE;
-  if (mode !== "dry-run" && mode !== "send") {
-    return res.end(JSON.stringify({ status: "disabled" }));
-  }
   try {
-    return res.end(JSON.stringify(await runPostmanCron(mode === "send")));
+    return res.end(JSON.stringify(await runPostmanCron()));
   } catch (error) {
-    console.error("Postman cron failed", error instanceof Error ? error.name : "unknown");
+    // Gmail and step failures are reported inside the 200 body; this is only for the database or a bug.
+    const message = error instanceof Error ? error.message : String(error);
+    console.error("Postman cron failed:", message);
     res.statusCode = 500;
-    return res.end(JSON.stringify({ error: "postman_cron_failed" }));
+    return res.end(JSON.stringify({ error: "postman_cron_failed", message: message.slice(0, 300) }));
   }
 }
