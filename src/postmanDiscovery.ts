@@ -11,7 +11,7 @@ import { renderEmail, searchTitles, splitName, isUS, templateDrift } from "./pos
 import { postmanSettings, type PostmanSettings } from "./postmanLimits.js";
 import {
   apolloPersonShape, apolloTitles, appliedClaimProblem, campaignGrantProblem, checkPersonalPhrase, companyKey,
-  deterministicPhrase, personalSentence, pickOrg, rankCandidates, type Grant,
+  deterministicPhrase, personalSentence, pickOrg, rankCandidates, companySearchPlan, type Grant,
 } from "./postmanCronRules.js";
 
 const APOLLO = "https://api.apollo.io/api/v1";
@@ -59,7 +59,7 @@ async function apolloPost(path: string, body: unknown) {
 async function resolveOrg(company: string, gate: CreditGate, rep: DiscoveryReport) {
   const key = companyKey(company);
   const cached = await one("SELECT * FROM postman_orgs WHERE company_key = $1", [key]);
-  if (cached) return cached.apollo_org_id ? { id: cached.apollo_org_id, name: cached.name, domain: cached.domain } : null;
+  if (cached) return cached.apollo_org_id ? { id: cached.apollo_org_id, name: cached.name, domain: cached.domain, employees: cached.employees ?? null } : null;
   if (!gate.can(1)) throw new CreditStop();
   rep.apollo_calls++;
   const j = await apolloPost("mixed_companies/search", { q_organization_name: company, page: 1, per_page: 10 });
@@ -67,8 +67,8 @@ async function resolveOrg(company: string, gate: CreditGate, rep: DiscoveryRepor
   rep.apollo_credits++;
   await q("INSERT INTO apollo_usage (contact_id, reason, credits, result) VALUES (NULL, $1, 1, $2)", [`${POSTMAN_APOLLO_REASON}: organization search`, `q=${company}`]);
   const org = pickOrg([...(j.organizations ?? []), ...(j.accounts ?? [])], company);
-  await q("INSERT INTO postman_orgs (company_key, apollo_org_id, name, domain) VALUES ($1,$2,$3,$4) ON CONFLICT (company_key) DO NOTHING",
-    [key, org?.id ?? null, org?.name ?? null, org?.domain ?? null]);
+  await q("INSERT INTO postman_orgs (company_key, apollo_org_id, name, domain, employees) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (company_key) DO NOTHING",
+    [key, org?.id ?? null, org?.name ?? null, org?.domain ?? null, org?.employees ?? null]);
   return org;
 }
 class CreditStop extends Error { constructor() { super("Postman Apollo daily credit budget reached"); } }
@@ -148,7 +148,8 @@ async function startCampaign(job: any, settings: PostmanSettings, gate: CreditGa
   // Keep application status separate: link a submitted application only if one exists for this company and role.
   const app = await one("SELECT id FROM applications WHERE lower(company) = lower($1) AND lower(role) = lower($2) AND status = 'submitted' ORDER BY id DESC LIMIT 1", [job.company, job.role]);
   const variant = pickVariant(job.role, description ?? "").variant;
-  const target = settings.postman_cron_people_per_campaign;
+  const plan = companySearchPlan(org.employees, settings);
+  const target = plan.target;
   const c = await one(
     `INSERT INTO postman_campaigns (application_id, company, role, domain, job_url, job_location, resume_variant, target, job_id, created_by, apollo_org_id)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'cron',$10)
@@ -162,8 +163,10 @@ async function startCampaign(job: any, settings: PostmanSettings, gate: CreditGa
   rep.campaigns_started++;
   // People API Search: 0 credits and no emails, per Apollo's docs.
   rep.apollo_calls++;
+  // Small companies: no title filter, ranking decides. Larger ones: role, recruiter, leader and startup titles.
   const s = await apolloPost("mixed_people/api_search", {
-    organization_ids: [org.id], person_titles: apolloTitles(searchTitles(job.role)), include_similar_titles: true,
+    organization_ids: [org.id],
+    ...(plan.filterTitles ? { person_titles: apolloTitles(searchTitles(job.role)), include_similar_titles: true } : {}),
     person_locations: ["United States"], page: 1, per_page: 100,
   });
   const people = ((s.people ?? []) as any[]).flatMap((raw) => {

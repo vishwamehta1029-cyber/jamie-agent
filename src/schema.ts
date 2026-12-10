@@ -555,5 +555,8 @@ INSERT INTO settings (key, value) VALUES ('postman_cron_people_per_campaign', '2
 INSERT INTO settings (key, value) VALUES ('postman_cron_window_start_hour', '10') ON CONFLICT (key) DO NOTHING;
 INSERT INTO settings (key, value) VALUES ('postman_cron_window_end_hour', '20') ON CONFLICT (key) DO NOTHING;
 INSERT INTO settings (key, value) VALUES ('postman_cron_defer_flag_ticks', '6') ON CONFLICT (key) DO NOTHING;
+ALTER TABLE postman_orgs ADD COLUMN IF NOT EXISTS employees INT;
+INSERT INTO settings (key, value) VALUES ('postman_small_company_employees', '200') ON CONFLICT (key) DO NOTHING;
+INSERT INTO settings (key, value) VALUES ('postman_small_company_people', '10') ON CONFLICT (key) DO NOTHING;
 INSERT INTO settings (key, value) VALUES ('postman_cron_lock', '{"until": "1970-01-01T00:00:00Z"}') ON CONFLICT (key) DO NOTHING;
 `;

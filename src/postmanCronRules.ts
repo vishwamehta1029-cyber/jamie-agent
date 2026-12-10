@@ -262,12 +262,13 @@ export function parseIntake(body: unknown): { rows: IntakeRow[]; rejected: { ind
 export const companyKey = (s: string) => s.toLowerCase().replace(/[,.]/g, " ").replace(/\b(inc|llc|ltd|corp|corporation|co|company|technologies|labs?)\b/g, " ").replace(/\s+/g, " ").trim();
 
 /** Best organization for a company name from Apollo organization search results: exact normalized name, else none. */
-export function pickOrg(orgs: any[], company: string): { id: string; name: string; domain: string | null } | null {
+export function pickOrg(orgs: any[], company: string): { id: string; name: string; domain: string | null; employees: number | null } | null {
   const want = companyKey(company);
   const hit = (orgs ?? []).find((o) => o?.id && companyKey(String(o.name ?? "")) === want);
   if (!hit) return null;
   const domain = String(hit.primary_domain ?? hit.website_url ?? "").toLowerCase().replace(/^https?:\/\//, "").replace(/^www\./, "").split("/")[0] || null;
-  return { id: String(hit.id), name: String(hit.name), domain };
+  const n = Number(hit.estimated_num_employees);
+  return { id: String(hit.id), name: String(hit.name), domain, employees: Number.isFinite(n) && n > 0 ? Math.floor(n) : null };
 }
 
 /** Apollo person (search or match response) to our shape. Field names are defensive: see the PR's unverified list. */
@@ -298,8 +299,20 @@ export function rankCandidates(people: { id: string; title: string; location: st
   return out.sort((a, b) => b.score - a.score);
 }
 
-/** Titles to send to Apollo people search: the role's families plus recruiters and leaders, de-duplicated, capped. */
-export function apolloTitles(titles: { team: string[]; recruiters: string[]; leaders: string[] }, max = 25): string[] {
-  return [...new Set([...titles.team, ...titles.recruiters, ...titles.leaders])].slice(0, max);
+/** Titles common at startups that a role-specific list misses. */
+export const STARTUP_TITLES = ["Software Engineer", "Machine Learning Engineer", "AI Engineer", "Member of Technical Staff", "Founding Engineer", "Head of Talent", "People Operations"];
+
+/** Titles to send to Apollo people search: the role's families plus recruiters, leaders and common startup titles, de-duplicated, capped. */
+export function apolloTitles(titles: { team: string[]; recruiters: string[]; leaders: string[] }, max = 32): string[] {
+  return [...new Set([...titles.team, ...titles.recruiters, ...titles.leaders, ...STARTUP_TITLES])].slice(0, max);
+}
+
+/**
+ * Small companies (Apollo headcount under the threshold) are searched without a title filter, so ranking sees every
+ * US employee, and get a smaller cap so one startup is not flooded. Unknown headcount is treated as large.
+ */
+export function companySearchPlan(employees: number | null, s: { postman_small_company_employees: number; postman_small_company_people: number; postman_cron_people_per_campaign: number }) {
+  const small = employees !== null && employees < s.postman_small_company_employees;
+  return { small, filterTitles: !small, target: small ? Math.min(s.postman_small_company_people, s.postman_cron_people_per_campaign) : s.postman_cron_people_per_campaign };
 }
 

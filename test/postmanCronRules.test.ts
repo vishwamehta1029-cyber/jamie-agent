@@ -210,9 +210,19 @@ test("intake parsing: Saved tab only, deduped within a payload, invalid rows rep
 
 // ---------- Apollo ----------
 
+test("company search plan: small companies drop the title filter and get a smaller cap", async () => {
+  const { companySearchPlan, apolloTitles } = await import("../src/postmanCronRules.ts");
+  const s = { postman_small_company_employees: 200, postman_small_company_people: 10, postman_cron_people_per_campaign: 20 };
+  assert.deepEqual(companySearchPlan(58, s), { small: true, filterTitles: false, target: 10 });
+  assert.deepEqual(companySearchPlan(5000, s), { small: false, filterTitles: true, target: 20 });
+  assert.deepEqual(companySearchPlan(null, s), { small: false, filterTitles: true, target: 20 });
+  assert.ok(apolloTitles({ team: ["Forward Deployed Engineer"], recruiters: ["Technical Recruiter"], leaders: ["CTO"] }).includes("Member of Technical Staff"));
+  assert.equal(pickOrg([{ id: "o", name: "Parasail", estimated_num_employees: 58 }], "Parasail")!.employees, 58);
+});
+
 test("organization pick requires an exact normalized name", () => {
   const orgs = [{ id: "o1", name: "Acme Robotics" }, { id: "o2", name: "Acme, Inc.", primary_domain: "acme.com" }];
-  assert.deepEqual(pickOrg(orgs, "Acme"), { id: "o2", name: "Acme, Inc.", domain: "acme.com" });
+  assert.deepEqual(pickOrg(orgs, "Acme"), { id: "o2", name: "Acme, Inc.", domain: "acme.com", employees: null });
   assert.equal(pickOrg(orgs, "Acme Labs Robotics Group"), null);
 });
 
