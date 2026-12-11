@@ -188,6 +188,30 @@
       "schedule": "42 4 * * *"
     },
     {
+      "path": "/api/postman",
+      "schedule": "2 5 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "22 5 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "42 5 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "2 6 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "22 6 * * *"
+    },
+    {
+      "path": "/api/postman",
+      "schedule": "42 6 * * *"
+    },
+    {
       "path": "/api/entrepreneur",
       "schedule": "7 16 * * *"
     },

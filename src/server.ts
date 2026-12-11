@@ -852,6 +852,8 @@ export function buildServer(profile = "all") {
         entrepreneur_enabled: z.boolean().optional().describe("Entrepreneur kill switch. false (default) = the daily cron does nothing; true = it discovers, looks up and sends"),
         entrepreneur_dry_run: z.boolean().optional().describe("Entrepreneur builds everything but sends nothing and spends no Apollo credits"),
         postman_cron_enabled: z.boolean().optional().describe("Postman cron stop switch. false (default) = every scheduled tick does nothing. Sending also needs POSTMAN_CRON_MODE=send in Vercel"),
+        postman_apollo_daily_credits: z.number().int().min(0).max(2000).optional().describe("Most Apollo credits Postman's discovery spends per day (about 1 per company plus 1 per enriched person)"),
+        postman_cron_window_end_hour: z.number().int().min(1).max(24).optional().describe("Pacific hour when Postman's cron stops sending each day (only matters while vercel.json still has ticks after it)"),
       },
     },
     async (s) => {

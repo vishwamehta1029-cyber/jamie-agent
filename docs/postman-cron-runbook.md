@@ -11,7 +11,7 @@ Postman's cron sends individualized outreach for LinkedIn saved jobs, every day 
 
 ## How a tick works
 
-Vercel calls `GET /api/postman` 39 times a day (3 entries per UTC hour, 16:00 to 04:59 UTC). Hobby fires each entry somewhere inside its hour. Every tick:
+Vercel calls `GET /api/postman` 45 times a day (3 entries per UTC hour, 16:00 to 06:59 UTC, so up to 10:59 PM Pacific in winter; `postman_cron_window_end_hour` decides when sending actually stops). Hobby fires each entry somewhere inside its hour. Every tick:
 
 1. Checks `POSTMAN_CRON_MODE` and `postman_cron_enabled`. If either says no, it stops.
 2. Takes the lease `postman_cron_lock` (TTL 360 s, longer than the 300 s max run). An expired lease is taken over automatically. Only the holder releases it.
