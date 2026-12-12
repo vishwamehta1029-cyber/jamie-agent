@@ -1,7 +1,8 @@
 // LinkedIn intake (Dec 2026): LinkedIn has no supported unattended read of Saved Jobs, so Vishwa runs a small
 // browser snippet on her signed-in Saved page (docs/linkedin-saved-sync.js) and it posts the list here.
 // Rows are upserted into jobs as source 'linkedin_saved', deduped by LinkedIn job id on jobs_source_ext_idx
-// (the same key jamie_scout_add_job uses), and queued for Postman. Application status is never touched.
+// (the same key jamie_scout_add_job uses). Every row feeds Administrator's queue; rows with postman !== false are also
+// queued for Postman (the "jamie" note). Application status is never touched.
 import { q } from "./db.js";
 import { parseIntake } from "./postmanCronRules.js";
 
@@ -14,12 +15,13 @@ export async function ingestSavedJobs(body: unknown) {
     // ON CONFLICT targets jobs_source_ext_idx. A job seen before keeps its Postman state; only a re-save is recorded.
     const row = (await q(
       `INSERT INTO jobs (source, external_id, url, company, role, location, description, status, postman_state, saved_seen_at, flags)
-       VALUES ('linkedin_saved', $1, $2, $3, $4, $5, $6, 'saved', 'queued', now(), '{}')
+       VALUES ('linkedin_saved', $1, $2, $3, $4, $5, $6, 'saved', CASE WHEN $7 THEN 'queued' END, now(), '{}')
        ON CONFLICT (source, external_id) WHERE external_id IS NOT NULL DO UPDATE SET
          saved_seen_at = now(), location = COALESCE(EXCLUDED.location, jobs.location),
+         postman_state = COALESCE(jobs.postman_state, EXCLUDED.postman_state),
          description = COALESCE(jobs.description, EXCLUDED.description), updated_at = now()
        RETURNING id, (xmax = 0) inserted`,
-      [r.external_id, r.url, r.company, r.role, r.location, r.description]
+      [r.external_id, r.url, r.company, r.role, r.location, r.description, r.postman]
     ))[0] as any;
     if (row.inserted) inserted++; else updated++;
   }

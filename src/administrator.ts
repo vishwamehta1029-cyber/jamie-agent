@@ -12,34 +12,18 @@ import { resumeLink } from "./links.js";
 import { KIT } from "./kit.js";
 import { gmailToken, gmail } from "./entrepreneur.js";
 import {
-  pickVariant, salaryFor, resolveStandard, checkAnswer, numberTokens, detectAts, normRole,
-  ATS_PLAYBOOK, RESUME_FILES, type Variant, type Question, type Filled,
+  pickVariant, salaryFor, checkAnswer, detectAts, normRole,
+  ATS_PLAYBOOK, RESUME_FILES, type Variant, type Question,
 } from "./adminRules.js";
+import { activeFactIds, brainNumbers, routeJob, jobTier, apiQuestions, answerQuestions, funnel } from "./adminAuto.js";
+import { tierFor, queueOrder, reasonCode, confirmationQuery, FINISH_OPTIONS, REASONS, type Tier } from "./autoApply.js";
+import { postmanMailbox } from "./postman.js";
+import { notifyOwner } from "./postmanCron.js";
 
 const ok = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data) }] });
 
-async function activeFactIds(query = q): Promise<Set<number>> {
-  return new Set((await query("SELECT id FROM facts WHERE active")).map((r: any) => r.id));
-}
-
-/** Every number that appears in an active brain fact or an approved answer: the only numbers a written answer may use. */
-async function brainNumbers(query = q): Promise<Set<string>> {
-  const rows = await query("SELECT fact AS t FROM facts WHERE active UNION ALL SELECT answer AS t FROM answers WHERE approved");
-  const out = new Set<string>();
-  for (const r of rows as any[]) for (const t of numberTokens(String(r.t))) { out.add(t.base); if (t.unit) out.add(t.base + t.unit); }
-  return out;
-}
-
-const tokens = (s: string) => new Set(s.toLowerCase().replace(/[^a-z0-9 ]/g, " ").split(/\s+/).filter((w) => w.length > 2 && !/^(the|and|you|your|for|are|what|why|how|this|with|our|have|would|tell|about)$/.test(w)));
-const overlap = (a: string, b: string) => {
-  const A = tokens(a), B = tokens(b);
-  if (!A.size || !B.size) return 0;
-  let n = 0; for (const w of A) if (B.has(w)) n++;
-  return n / Math.min(A.size, B.size);
-};
-
 export async function findDuplicate(company: string, role: string, url?: string | null, query = q) {
-  const rows = await query("SELECT id, company, role, url, status, submitted_at FROM applications WHERE lower(company) = lower($1) AND status NOT IN ('skipped','failed','retry')", [company]);
+  const rows = await query("SELECT id, company, role, url, status, submitted_at FROM applications WHERE lower(company) = lower($1) AND status NOT IN ('skipped','failed','retry','claude_queue','dry_run')", [company]);
   return (rows as any[]).find((r) => (url && r.url === url) || normRole(r.role) === normRole(role)) ?? null;
 }
 
@@ -62,7 +46,7 @@ async function gmailPrior(company: string): Promise<{ checked: boolean; confirma
       if (r.status !== 200) throw new Error(`Gmail HTTP ${r.status}`);
       return (r.json?.messages ?? []).length as number;
     };
-    const confirmations = await count(`"${name}" ("thank you for applying" OR "application received" OR "we received your application" OR "thanks for applying") newer_than:365d -in:sent`);
+    const confirmations = await count(confirmationQuery(name));
     const outreach = await count(`in:sent "${name}" newer_than:365d`);
     return { checked: true, confirmations, outreach };
   } catch {
@@ -163,51 +147,73 @@ export function registerAdministratorTools(server: McpServer) {
   server.registerTool(
     "jamie_admin_start_run",
     {
-      description: "Administrator: start an autopilot run (call first, every time). Returns run_id and the per-run cap, or stop if autopilot paused itself. Also closes out applications a crashed run left half-done (they go to Vishwa to check, never retried).",
-      inputSchema: { trigger: z.string().optional().describe("scheduled, or what Vishwa asked"), platform: platform.optional() },
+      description: "Administrator: start an autopilot run (call first, every time). Returns run_id and the per-run cap, or stop if autopilot paused itself. Also closes out applications a crashed run left half-done (they go to Vishwa to check, never retried). dry_run: fill but never submit (runner tests).",
+      inputSchema: { trigger: z.string().optional().describe("scheduled, or what Vishwa asked"), platform: platform.optional(), dry_run: z.boolean().optional() },
     },
-    async ({ trigger, platform }) => {
+    async ({ trigger, platform, dry_run }) => {
       const paused = await pausedReason();
-      if (paused) return ok({ stop: true, reason: paused, fix: "Vishwa checks the failures, then says to unpause (jamie_admin_unpause)" });
-      const stale = await q(`UPDATE applications SET status = 'handoff', handoff_reason = 'A run stopped mid-application; check whether it was submitted', updated_at = now()
+      if (paused && !dry_run) return ok({ stop: true, reason: paused, fix: "Vishwa checks the failures, then says to unpause (jamie_admin_unpause)" });
+      const stale = await q(`UPDATE applications SET status = 'handoff', reason_code = coalesce(reason_code, 'other'), finish_option = 'parked', handoff_reason = 'A run stopped mid-application; check whether it was submitted', updated_at = now()
         WHERE status = 'in_progress' AND autopilot AND updated_at < now() - interval '2 hours'
         AND NOT EXISTS (SELECT 1 FROM admin_runs r WHERE r.id = applications.run_id AND r.finished_at IS NULL AND r.worker_token IS NOT NULL)
         RETURNING company, role`);
       const cap = Number((await getSetting("admin_run_cap")) ?? 15);
       const token = platform ? randomUUID() : null;
-      const run = await one("INSERT INTO admin_runs (cap, trigger, worker_platform, worker_token, heartbeat_at) VALUES ($1, $2, $3, $4, CASE WHEN $4::uuid IS NOT NULL THEN now() END) RETURNING id", [cap, trigger ?? null, platform ?? null, token]);
-      return ok({ run_id: run.id, ...(token ? { worker_token: token } : {}), cap, mass_apps: await massToday(), stale_moved_to_handoff: stale, next: "jamie_admin_queue, then prepare each job with this run_id" });
+      const run = await one("INSERT INTO admin_runs (cap, trigger, worker_platform, worker_token, heartbeat_at, dry_run) VALUES ($1, $2, $3, $4, CASE WHEN $4::uuid IS NOT NULL THEN now() END, $5) RETURNING id", [cap, trigger ?? null, platform ?? null, token, !!dry_run]);
+      return ok({ run_id: run.id, ...(token ? { worker_token: token } : {}), cap, dry_run: !!dry_run, mass_apps: await massToday(), stale_moved_to_handoff: stale.length, next: "jamie_admin_queue, then prepare each job with this run_id" });
     }
   );
 
   server.registerTool(
     "jamie_admin_finish_run",
     {
-      description: "Administrator: end a run and get its summary (submitted, answers Jamie wrote, handoffs, failures). Put the summary in the handoff and the final message.",
+      description: "Administrator: end a run. Returns `text`, the finished summary to relay word for word (submitted, parked with links, failures, funnel). The server also emails it to Vishwa when anything was parked.",
       inputSchema: { run_id: z.number().int(), worker_token: workerToken },
     },
-    async ({ run_id, worker_token }) => transaction(async ({ q, one }) => {
-      if (!(await ownsRun(one, run_id, worker_token))) return ok({ stop: true, reason: "Worker no longer owns this run." });
-      const apps = await q("SELECT id, company, role, url, status, resume_used, handoff_reason, notes FROM applications WHERE run_id = $1 ORDER BY id", [run_id]);
-      if (worker_token && apps.some((app) => app.status === "in_progress")) {
-        return ok({ stop: true, reason: "Reconcile the in-progress application before finishing." });
+    async ({ run_id, worker_token }) => {
+      const res = await transaction(async ({ q, one }) => {
+        if (!(await ownsRun(one, run_id, worker_token))) return { stop: true, reason: "Worker no longer owns this run." } as any;
+        const apps = await q("SELECT id, company, role, url, apply_url, park_url, status, resume_used, handoff_reason, reason_code, finish_option, notes FROM applications WHERE run_id = $1 ORDER BY id", [run_id]);
+        if (worker_token && apps.some((app) => app.status === "in_progress")) {
+          return { stop: true, reason: "Reconcile the in-progress application before finishing." } as any;
+        }
+        const run = await one("SELECT dry_run FROM admin_runs WHERE id = $1", [run_id]);
+        const written = await q(`SELECT count(*)::int n FROM submitted_answers s JOIN applications a ON a.id = s.application_id
+          JOIN answers w ON w.id = s.answer_id WHERE a.run_id = $1 AND w.question_type IN ('written_by_autopilot','written_by_model')`, [run_id]);
+        const by = (st: string) => (apps as any[]).filter((a) => a.status === st);
+        const m = await massToday(one);
+        const summary = {
+          submitted: by("submitted").map((a) => `${a.company}: ${a.role} (${a.finish_option ?? "claude"})`),
+          parked: by("handoff").map((a) => `${a.company}: ${a.role} [${a.reason_code ?? "other"}] ${a.park_url ?? a.apply_url ?? a.url}`),
+          for_claude: by("claude_queue").map((a) => `${a.company}: ${a.role} [${a.reason_code ?? "other"}]`),
+          failed: by("failed").map((a) => `${a.company}: ${a.role} [${a.reason_code ?? "other"}]`),
+          dry_run: by("dry_run").map((a) => `${a.company}: ${a.role} (filled, not submitted; ${a.finish_option})`),
+          skipped: by("skipped").length,
+          written_answers: written[0]?.n ?? 0,
+          paused: await pausedReason(one),
+          mass_apps_today: m,
+        };
+        const lines = [
+          `${run?.dry_run ? "DRY RUN. " : ""}Run #${run_id}: ${summary.submitted.length} submitted (today ${m.used}/${m.cap}), ${summary.parked.length} parked for Vishwa, ${summary.for_claude.length} passed to Claude, ${summary.failed.length} failed, ${summary.skipped} skipped.`,
+          ...(summary.paused ? [`PAUSED: ${summary.paused}`] : []),
+          ...(summary.parked.length ? ["Needs Vishwa (one step each):", ...summary.parked.map((x) => `- ${x}`)] : []),
+          ...(summary.submitted.length ? ["Submitted:", ...summary.submitted.map((x) => `- ${x}`)] : []),
+          ...(summary.dry_run.length ? ["Dry run:", ...summary.dry_run.map((x) => `- ${x}`)] : []),
+          ...(summary.failed.length ? ["Failed:", ...summary.failed.map((x) => `- ${x}`)] : []),
+          ...(summary.written_answers ? [`Answers written this run: ${summary.written_answers} (saved to the answer bank; jamie_admin_report shows them)`] : []),
+        ];
+        const text = lines.join("\n");
+        const finished = await one("UPDATE admin_runs SET finished_at = now(), summary = $2 WHERE id = $1 AND finished_at IS NULL AND worker_token IS NOT DISTINCT FROM $3::uuid RETURNING id", [run_id, JSON.stringify({ ...summary, text }), worker_token ?? null]);
+        if (!finished) return { stop: true, reason: "Worker no longer owns this run." } as any;
+        return { text, parked: summary.parked.length, dry: !!run?.dry_run };
+      });
+      if (res.stop) return ok(res);
+      let emailed: unknown = false;
+      if (res.parked && !res.dry && process.env.GMAIL_REFRESH_TOKEN) {
+        emailed = await notifyOwner(await postmanMailbox(), "admin_run", `admin_run:${run_id}`, `Jamie: ${res.parked} job(s) parked for you`, res.text, "Jamie").catch((e) => `email failed: ${String(e?.message ?? e).slice(0, 80)}`);
       }
-      const written = await q(`SELECT a.company, s.question, s.answer FROM submitted_answers s JOIN applications a ON a.id = s.application_id
-        JOIN answers w ON w.id = s.answer_id WHERE a.run_id = $1 AND w.question_type = 'written_by_autopilot'`, [run_id]);
-      const by = (st: string) => (apps as any[]).filter((a) => a.status === st);
-      const summary = {
-        submitted: by("submitted").map((a) => `${a.company}: ${a.role} (${a.resume_used})`),
-        handoffs: by("handoff").map((a) => `${a.company}: ${a.role} (${a.handoff_reason}) ${a.url}`),
-        failed: by("failed").map((a) => `${a.company}: ${a.role} (${String(a.notes ?? "").split("\n").pop()})`),
-        skipped: by("skipped").length,
-        written_answers: written,
-        paused: await pausedReason(one),
-        mass_apps_today: await massToday(one),
-      };
-      const finished = await one("UPDATE admin_runs SET finished_at = now(), summary = $2 WHERE id = $1 AND finished_at IS NULL AND worker_token IS NOT DISTINCT FROM $3::uuid RETURNING id", [run_id, JSON.stringify(summary), worker_token ?? null]);
-      if (!finished) return ok({ stop: true, reason: "Worker no longer owns this run." });
-      return ok(summary);
-    })
+      return ok({ text: res.text, emailed });
+    }
   );
 
   server.registerTool(
@@ -242,23 +248,35 @@ export function registerAdministratorTools(server: McpServer) {
   server.registerTool(
     "jamie_admin_queue",
     {
-      description: "Administrator: the next jobs to apply to. Vishwa's LinkedIn saved jobs come first (her picks), then Scout's shortlist by fit. Duplicates are already removed in code; each comes with its resume pick and ATS. If it's empty, read her LinkedIn Jobs tracker (Saved) and add each job with jamie_scout_add_job source linkedin_saved.",
-      inputSchema: { limit: z.number().int().min(1).max(50).optional() },
+      description: "Administrator: the next jobs to apply to, ordered by tier (1 Greenhouse/Lever/Ashby, 2 Workday/iCIMS/Taleo, 3 unknown), then Vishwa's LinkedIn saved picks, then fit. Duplicates removed in code; each comes with tier, ATS and the employer's own apply_url when found. for \"claude\" returns only the fallback list: jobs the local runner passed down and tier 2 jobs.",
+      inputSchema: { limit: z.number().int().min(1).max(50).optional(), for: z.enum(["runner", "claude", "any"]).optional(), max_tier: z.number().int().min(1).max(3).optional() },
     },
-    async ({ limit }) => {
-      const jobs = await q("SELECT id, company, role, url, fit_score, fit_reason, status, resume, source FROM jobs WHERE status IN ('shortlisted','handed_off') ORDER BY (source = 'linkedin_saved') DESC, fit_score DESC NULLS LAST, id LIMIT 200");
+    async ({ limit, for: who, max_tier }) => {
+      const want = limit ?? 10;
+      if (who === "claude") {
+        const passed = await q(`SELECT a.id application_id, a.company, a.role, coalesce(a.apply_url, a.url) url, a.ats, a.ats_tier tier, a.reason_code, a.job_id
+          FROM applications a WHERE a.status = 'claude_queue' ORDER BY a.updated_at LIMIT $1`, [want]);
+        const left = want - passed.length;
+        const tier2 = left > 0 ? (await q(`SELECT id, company, role, url, extracted, fit_score, source FROM jobs WHERE status IN ('shortlisted','handed_off') OR (source = 'linkedin_saved' AND status = 'saved') ORDER BY id LIMIT 200`) as any[])
+          .map((j) => ({ ...j, ...jobTier(j) })).filter((j) => j.tier === 2).slice(0, left) : [];
+        return ok({ fallback: passed.map((p: any) => ({ ...p, scout_job_id: p.job_id ? Number(p.job_id) : null, passed_down: true })),
+          tier2: tier2.map((j) => ({ scout_job_id: j.id, company: j.company, role: j.role, url: j.apply_url, ats: j.ats })), mass_apps: await massToday() });
+      }
+      const jobs = (await q(`SELECT id, company, role, url, fit_score, fit_reason, status, resume, source, extracted FROM jobs
+        WHERE status IN ('shortlisted','handed_off') OR (source = 'linkedin_saved' AND status = 'saved') LIMIT 400`)) as any[];
+      const ordered = queueOrder(jobs.map((j) => ({ ...j, ...jobTier(j), saved: j.source === "linkedin_saved", fit: j.fit_score == null ? null : Number(j.fit_score) })));
       const out: any[] = [];
-      for (const j of jobs as any[]) {
-        if (out.length >= (limit ?? 10)) break;
+      for (const j of ordered) {
+        if (out.length >= want) break;
+        if (max_tier && j.tier > max_tier) continue;
         const dup = await findDuplicate(j.company, j.role, j.url);
         if (dup) { await q("UPDATE jobs SET status = 'applied' WHERE id = $1 AND $2::text = 'submitted'", [j.id, dup.status]); continue; }
-        const ats = detectAts(j.url);
         const pv = ["fde", "ai_engineer", "gtm"].includes(j.resume) ? { variant: j.resume as Variant } : pickVariant(j.role);
-        out.push({ scout_job_id: j.id, her_pick: j.source === "linkedin_saved", company: j.company, role: j.role, url: j.url, ats, resume: RESUME_FILES[pv.variant], fit: j.fit_score, why: j.fit_reason, needs_vishwa: ATS_PLAYBOOK[ats]?.handoff ?? null });
+        out.push({ scout_job_id: j.id, tier: j.tier, her_pick: j.saved, company: j.company, role: j.role, url: j.apply_url, ats: j.ats, resume: RESUME_FILES[pv.variant], fit: j.fit });
       }
       return ok({
         autopilot: (await getSetting("admin_autopilot")) !== false, mass_apps: await massToday(), queue: out,
-        ...(out.length ? {} : { next: "Queue is empty: open https://www.linkedin.com/jobs-tracker/ (Saved), and for each saved job open it, get_page_text, and send it to jamie_scout_add_job with source linkedin_saved and external_id = the LinkedIn job id. Then call jamie_admin_queue again." }),
+        ...(out.length ? {} : { next: "Queue is empty. New saved jobs arrive through the Send to Jamie bookmarklet or jamie_postman_intake." }),
       });
     }
   );
@@ -266,7 +284,7 @@ export function registerAdministratorTools(server: McpServer) {
   server.registerTool(
     "jamie_admin_prepare",
     {
-      description: "Administrator: start one application. Code checks duplicates and the daily mass cap, picks the resume, works out salary, opens the application record, and returns the ATS playbook, past lessons and a 15-minute resume link (resume.url), so jamie_admin_resume is not needed. include_kit true also returns the browser kit, so jamie_playbook include_kit is not needed.",
+      description: "Administrator: start one application. Code routes a LinkedIn job to the employer's own posting, checks duplicates and the daily mass cap, picks the resume, works out salary, opens the application record, fetches the application questions from the ATS API where it has one and pre-answers them (precheck), and returns a 15-minute resume link. include_kit true also returns the browser kit.",
       inputSchema: {
         company: z.string(), role: z.string(), url: z.string(),
         scout_job_id: z.number().int().optional(),
@@ -278,67 +296,99 @@ export function registerAdministratorTools(server: McpServer) {
         worker_token: workerToken,
         force_after_gmail: z.boolean().optional().describe("Only when Vishwa says to apply despite a past confirmation from this company"),
         include_kit: z.boolean().optional().describe("Return the browser kit too (first application of a session or subagent)"),
+        client: z.enum(["runner", "claude", "other"]).optional().describe("runner = the local Playwright runner"),
       },
     },
-    async (a) => transaction(async ({ q, one }) => {
-      const paused = await pausedReason(one);
-      if (paused) return ok({ stop: true, reason: paused });
-      if (a.run_id) {
-        if (!(await ownsRun(one, a.run_id, a.worker_token))) return ok({ stop: true, reason: "Worker no longer owns this run." });
-        const run = await one("SELECT cap, finished_at FROM admin_runs WHERE id = $1", [a.run_id]);
-        if (!run || run.finished_at) return ok({ stop: true, reason: "run not open; call jamie_admin_start_run" });
-        const counts = await one(`SELECT count(*) FILTER (WHERE status IN ('submitted', 'in_progress'))::int AS used,
-          count(*) FILTER (WHERE status = 'in_progress')::int AS in_progress FROM applications WHERE run_id = $1`, [a.run_id]);
-        if (a.worker_token && counts.in_progress > 0) return ok({ stop: true, reason: "Reconcile the in-progress application before preparing another role." });
-        const used = counts.used;
-        if (used >= run.cap) return ok({ stop: true, reason: `run cap reached (${used}/${run.cap}); call jamie_admin_finish_run` });
-      }
-      const dup = await findDuplicate(a.company, a.role, a.url, q);
-      if (dup) return ok({ skip: true, reason: `already ${dup.status} (application #${dup.id})`, application: dup });
-      const prior = a.force_after_gmail ? { checked: false } : await gmailPrior(a.company);
-      if (prior.checked && (prior.confirmations ?? 0) > 0) {
-        if (a.scout_job_id) await q("UPDATE jobs SET status = 'skipped' WHERE id = $1", [a.scout_job_id]);
-        return ok({ skip: true, reason: `Gmail has an application confirmation from ${a.company} in the last year, so this job was skipped. Move to the next job. If Vishwa wants it anyway, prepare again with force_after_gmail true.`, gmail: prior });
-      }
-      const tier = a.tier ?? "mass";
-      if (tier === "mass") {
-        const m = await massToday(one);
-        if (m.used >= m.cap) return ok({ stop: true, reason: `daily mass cap reached (${m.used}/${m.cap}); tell Vishwa and stop mass apps for today` });
-      }
-      const ats = detectAts(a.url);
-      const signedIn = await one("SELECT id FROM applications WHERE status = 'retry' AND lower(company) = lower($1) LIMIT 1", [a.company]);
-      // Use the posting Scout already stored, so the model never copies it into this call
-      const job = a.scout_job_id ? await one("SELECT description, resume FROM jobs WHERE id = $1", [a.scout_job_id]) : null;
-      const jd = a.job_description ?? job?.description ?? "";
-      const pv = pickVariant(a.role, jd);
-      const range = extractSalary(jd);
-      const autopilot = (await getSetting("admin_autopilot", one)) !== false;
-      const app = await one(
-        `INSERT INTO applications (company, role, url, location, ats, resume_used, tier, status, job_id, jd_text, source, autopilot, run_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,'in_progress',$8,$9,$10,$11,$12) RETURNING id`,
-        [a.company, a.role, a.url, a.location ?? null, ats, RESUME_FILES[pv.variant], tier, a.scout_job_id ? String(a.scout_job_id) : null, jd || null, a.source ?? "LinkedIn", autopilot, a.run_id ?? null]
-      );
-      if (a.scout_job_id) await q("UPDATE jobs SET status = 'handed_off' WHERE id = $1", [a.scout_job_id]);
-      const lessons = await q(
-        `SELECT left(lesson, 450) lesson FROM lessons WHERE topic = $1 OR topic = 'ats:any'
-         ORDER BY (lesson ILIKE '%' || $2 || '%') DESC, id DESC LIMIT 5`, [`ats:${ats}`, a.company]);
-      const play = { ...ATS_PLAYBOOK[ats] };
-      if (signedIn) { play.handoff = undefined; await q("UPDATE applications SET status = 'skipped', notes = concat_ws(E'\\n', notes, 'Retried after Vishwa signed in') WHERE id = $1", [signedIn.id]); }
-      return ok({
-        vishwa_signed_in: !!signedIn,
-        application_id: app.id,
-        gmail_checked: prior.checked ? { confirmations: 0, outreach: (prior as any).outreach ?? 0 } : "not checked by server: search Gmail yourself before submitting",
-        autopilot,
-        resume: { variant: pv.variant, filename: RESUME_FILES[pv.variant], why: pv.why, ...(play.handoff ? {} : { url: resumeLink(pv.variant), expires_in_min: 15 }) },
-        salary: salaryFor(jd, range),
-        ats, upload_resume_to: play.resume, ats_notes: play.notes, lessons: lessons.map((l: any) => l.lesson),
-        handoff: play.handoff ?? null,
-        next: play.handoff
-          ? `Call jamie_admin_done outcome "handoff" with reason "${play.handoff}".`
-          : "Open the form, run the kit, __jamie.scan(), jamie_admin_fill with every question, then await __jamie.run(values, resume.url, resume.filename).",
-        ...(a.include_kit && !play.handoff ? { kit: KIT } : {}),
+    async (a) => {
+      // Network work (routing, ATS questions) happens outside the transaction.
+      const jobRow = a.scout_job_id ? await one("SELECT id, company, role, url, location, description, resume, extracted, salary_min, salary_max FROM jobs WHERE id = $1", [a.scout_job_id]) : null;
+      const route = jobRow
+        ? await Promise.race([routeJob(jobRow), new Promise<null>((r) => setTimeout(() => r(null), 20000))]).catch(() => null) ?? { ats: detectAts(a.url), url: a.url, routed: "none" as const }
+        : { ats: detectAts(a.url), url: a.url, routed: "direct" as const };
+      const applyUrl = route.url;
+      const ats = route.ats;
+      const tierN = tierFor(ats);
+      const apiQs = tierN === 1 ? await apiQuestions(applyUrl) : null;
+
+      const res = await transaction(async ({ q, one }) => {
+        const paused = await pausedReason(one);
+        let dry = false;
+        if (a.run_id) {
+          if (!(await ownsRun(one, a.run_id, a.worker_token))) return { stop: true, reason: "Worker no longer owns this run." };
+          const run = await one("SELECT cap, finished_at, dry_run FROM admin_runs WHERE id = $1", [a.run_id]);
+          if (!run || run.finished_at) return { stop: true, reason: "run not open; call jamie_admin_start_run" };
+          dry = !!run.dry_run;
+          const counts = await one(`SELECT count(*) FILTER (WHERE status IN ('submitted', 'in_progress'))::int AS used,
+            count(*) FILTER (WHERE status = 'in_progress')::int AS in_progress FROM applications WHERE run_id = $1`, [a.run_id]);
+          if (a.worker_token && counts.in_progress > 0) return { stop: true, reason: "Reconcile the in-progress application before preparing another role." };
+          if (counts.used >= run.cap) return { stop: true, reason: `run cap reached (${counts.used}/${run.cap}); call jamie_admin_finish_run` };
+        }
+        if (paused && !dry) return { stop: true, reason: paused };
+        const dup = await findDuplicate(a.company, a.role, a.url, q) ?? (applyUrl !== a.url ? await findDuplicate(a.company, a.role, applyUrl, q) : null);
+        if (dup) return { skip: true, reason: `already ${dup.status} (application #${dup.id})`, application: dup };
+        const prior = a.force_after_gmail ? { checked: false } : await gmailPrior(a.company);
+        if (prior.checked && (prior.confirmations ?? 0) > 0) {
+          if (a.scout_job_id && !dry) await q("UPDATE jobs SET status = 'skipped' WHERE id = $1", [a.scout_job_id]);
+          return { skip: true, reason: `Gmail has an application confirmation from ${a.company} in the last year, so this job was skipped. Move to the next job. If Vishwa wants it anyway, prepare again with force_after_gmail true.`, gmail: prior };
+        }
+        const tier = a.tier ?? "mass";
+        if (tier === "mass" && !dry) {
+          const m = await massToday(one);
+          if (m.used >= m.cap) return { stop: true, reason: `daily mass cap reached (${m.used}/${m.cap}); tell Vishwa and stop mass apps for today` };
+        }
+        const retried = await one(`SELECT id, status FROM applications WHERE status IN ('retry','claude_queue') AND lower(company) = lower($1)
+          AND (lower(role) = lower($2) OR status = 'retry') ORDER BY id DESC LIMIT 1`, [a.company, a.role]);
+        const jd = a.job_description ?? jobRow?.description ?? "";
+        const pv = pickVariant(a.role, jd);
+        const range = jobRow?.salary_min && jobRow?.salary_max ? { min: Number(jobRow.salary_min), max: Number(jobRow.salary_max) } : extractSalary(jd);
+        const autopilot = (await getSetting("admin_autopilot", one)) !== false;
+        const app = await one(
+          `INSERT INTO applications (company, role, url, location, ats, resume_used, tier, status, job_id, jd_text, source, autopilot, run_id, ats_tier, apply_url)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,'in_progress',$8,$9,$10,$11,$12,$13,$14) RETURNING id`,
+          [a.company, a.role, a.url, a.location ?? jobRow?.location ?? null, ats, RESUME_FILES[pv.variant], tier, a.scout_job_id ? String(a.scout_job_id) : null, jd || null, a.source ?? "LinkedIn", autopilot, a.run_id ?? null, tierN, applyUrl]
+        );
+        if (a.scout_job_id) await q("UPDATE jobs SET status = 'handed_off' WHERE id = $1", [a.scout_job_id]);
+        const lessons = await q(
+          `SELECT left(lesson, 450) lesson FROM lessons WHERE topic = $1 OR topic = 'ats:any'
+           ORDER BY (lesson ILIKE '%' || $2 || '%') DESC, id DESC LIMIT 5`, [`ats:${ats}`, a.company]);
+        const play = { ...ATS_PLAYBOOK[ats] };
+        const tier2Runner = a.client === "runner" && tierN === 2 && process.env.RUNNER_TIER2 === "1";
+        if (retried || tier2Runner) play.handoff = undefined;
+        if (retried) await q("UPDATE applications SET status = 'skipped', notes = concat_ws(E'\\n', notes, $2::text) WHERE id = $1", [retried.id, `Retried as application #${app.id}`]);
+        return {
+          app_id: app.id, ats, tierN, applyUrl, jd, pv, range, autopilot, play, lessons, prior, retried: !!retried, tier2Runner, dry,
+        };
       });
-    })
+      if ((res as any).stop || (res as any).skip) return ok(res);
+      const r = res as any;
+      // Precheck: answer the API's questions now, so a required question nothing can answer is parked before a browser opens.
+      let precheck: any = null;
+      if (apiQs && !r.play.handoff) {
+        const appRow = await one("SELECT id, company, role, ats, jd_text, source FROM applications WHERE id = $1", [r.app_id]);
+        const pre = await answerQuestions(appRow, apiQs.questions, { q, one }, { allowModel: true });
+        precheck = { option: pre.option, filled: pre.filled.length, needs_writing: pre.needs_writing.map((n) => n.label), unanswerable_required: pre.unanswerable_required, blocked: pre.blocked, model_calls: pre.model_calls };
+      }
+      const park = precheck && (precheck.unanswerable_required.length || precheck.blocked.length);
+      return ok({
+        application_id: r.app_id, tier: r.tierN, ats: r.ats, apply_url: r.applyUrl, routed: route.routed,
+        vishwa_signed_in: r.retried,
+        gmail_checked: r.prior.checked ? { confirmations: 0, outreach: r.prior.outreach ?? 0 } : "not checked by server: search Gmail yourself before submitting",
+        autopilot: r.autopilot, dry_run: r.dry,
+        resume: { variant: r.pv.variant, filename: RESUME_FILES[r.pv.variant as Variant], why: r.pv.why, ...(r.play.handoff ? {} : { url: resumeLink(r.pv.variant), expires_in_min: 15 }) },
+        salary: salaryFor(r.jd, r.range),
+        upload_resume_to: r.play.resume, submit: r.play.submit ?? null, ats_notes: r.play.notes, lessons: r.lessons.map((l: any) => l.lesson),
+        ...(apiQs ? { questions_source: apiQs.source, questions: apiQs.questions } : {}),
+        ...(precheck ? { precheck } : {}),
+        ...(r.tier2Runner ? { account: { portal_url: r.applyUrl, flow: "credential op on /api/runner, then email_code op" } } : {}),
+        handoff: r.play.handoff ?? null,
+        next: r.play.handoff
+          ? `Call jamie_admin_done outcome "handoff" with reason "${r.play.handoff}".`
+          : park
+            ? "A required question can't be answered from the brain. Call jamie_admin_done outcome handoff with reason_code unanswerable_question; do not open the form."
+            : "Open apply_url, run the kit, __jamie.scan(), jamie_admin_fill with every question, then await __jamie.run(values, resume.url, resume.filename).",
+        ...(a.include_kit && !r.play.handoff ? { kit: KIT } : {}),
+      });
+    }
   );
 
   server.registerTool(
@@ -363,51 +413,33 @@ export function registerAdministratorTools(server: McpServer) {
   server.registerTool(
     "jamie_admin_fill",
     {
-      description: "Administrator: send every question on the form (label, type, options, required, max_chars). Code answers all factual ones (contact, links, work authorization, sponsorship, salary, start date, education, EEO, yes/no logistics) and reuses saved answers. Only needs_writing comes back for you to write, using the posting's exact keywords and only facts from the brain.",
+      description: "Administrator: send every question on the form (label, type, options, required, max_chars). Code answers in order: standard facts, the cached form plan, the answer bank, code templates for common questions, then one server-side model call from brain facts (validated and saved to the bank). Only what none of those can answer comes back in needs_writing. `option` says which tier finished the answers.",
       inputSchema: {
         application_id: z.number().int(),
         worker_token: workerToken,
+        allow_model: z.boolean().optional().describe("Default true. false = never call the server model (needs_writing comes back instead)"),
         questions: z.array(z.object({ label: z.string(), type: z.string().optional(), options: z.array(z.string()).optional(), required: z.boolean().optional(), max_chars: z.number().int().optional() })),
       },
     },
-    async ({ application_id, questions, worker_token }) => transaction(async ({ q, one }) => {
+    async ({ application_id, questions, worker_token, allow_model }) => {
       const application = await one("SELECT run_id FROM applications WHERE id = $1", [application_id]);
       if (application?.run_id && !(await ownsRun(one, application.run_id, worker_token))) {
         return ok({ stop: true, reason: "Worker no longer owns this run." });
       }
-      const app = await one("SELECT * FROM applications WHERE id = $1 FOR UPDATE", [application_id]);
+      const app = await one("SELECT id, company, role, ats, jd_text, source, status FROM applications WHERE id = $1", [application_id]);
       if (!app) return ok({ refused: true, reason: "no such application" });
-      const facts = await activeFactIds(q);
-      const ctx = { jd: app.jd_text ?? "", source: app.source ?? "LinkedIn" };
-      const bank = await q("SELECT id, question, answer, role_type FROM answers WHERE approved AND reusable");
-      const filled: (Filled & { answer_id?: number })[] = [];
-      const needs: any[] = [];
-      const blocked: any[] = [];
-      const skippedOptional: string[] = [];
-      for (const qn of questions as Question[]) {
-        if (/resume|\bcv\b/i.test(qn.label) && (qn.type === "file" || /upload|attach/i.test(qn.label))) { filled.push({ label: qn.label, value: `upload ${app.resume_used}`, source: "resume", fact_ids: [] }); continue; }
-        const s = resolveStandard(qn, ctx, facts);
-        if (s && "blocked" in s) { blocked.push(s); continue; }
-        if (s) { filled.push(s); continue; }
-        const best = (bank as any[]).map((b) => ({ b, score: overlap(qn.label, b.question) })).sort((x, y) => y.score - x.score)[0];
-        if (best && best.score >= 0.75 && (!qn.max_chars || best.b.answer.length <= qn.max_chars) && !qn.options?.length) {
-          filled.push({ label: qn.label, value: best.b.answer, source: "bank", fact_ids: [], answer_id: best.b.id });
-          continue;
-        }
-        if (qn.required === false && !qn.options?.length) { skippedOptional.push(qn.label); continue; }
-        const near = (bank as any[]).map((b) => ({ id: b.id, question: b.question, answer: b.answer, score: overlap(qn.label, b.question) })).filter((x) => x.score >= 0.3).sort((x, y) => y.score - x.score).slice(0, 3);
-        needs.push({ label: qn.label, options: qn.options, max_chars: qn.max_chars, start_from: near });
-      }
-      await q("UPDATE applications SET status = 'in_progress', updated_at = now() WHERE id = $1", [application_id]);
+      const r = await answerQuestions(app, questions as Question[], { q, one }, { allowModel: allow_model !== false });
+      await q("UPDATE applications SET status = CASE WHEN status IN ('in_progress','retry') THEN 'in_progress' ELSE status END, form_plan_key = $2, updated_at = now() WHERE id = $1", [application_id, r.plan_key]);
       return ok({
-        filled, needs_writing: needs, blocked, optional_left_blank: skippedOptional,
-        rules_for_writing: [
+        filled: r.filled, needs_writing: r.needs_writing, blocked: r.blocked, optional_left_blank: r.optional_left_blank,
+        unanswerable_required: r.unanswerable_required, option: r.option, cache_hit: r.cache_hit, model_calls: r.model_calls,
+        ...(r.needs_writing.length ? { rules_for_writing: [
           "Use only facts in Jamie's brain; mirror the posting's exact keywords where true",
           "Short and specific; her voice; no em dashes; never frame learning or ramping up as a challenge",
           "Run jamie_admin_check on everything you write, fix every problem, then submit",
-        ],
+        ] } : {}),
       });
-    })
+    }
   );
 
   server.registerTool(
@@ -426,17 +458,21 @@ export function registerAdministratorTools(server: McpServer) {
   server.registerTool(
     "jamie_admin_done",
     {
-      description: "Administrator: close out an application. outcome submitted (after the confirmation page shows), handoff (needs a sign-in, account, CAPTCHA, or anything only Vishwa can do), or skipped. For submitted, pass every answer that went in; code re-checks written answers, logs them for Vishwa's review, saves new ones to the answer bank and marks the Scout job applied.",
+      description: "Administrator: close out an application. outcome submitted (after the confirmation page shows), handoff (parked for Vishwa: sign-in, CAPTCHA, unanswerable question...), skipped, failed, or dry_run (runner test: filled, never submitted). Pass reason_code (or a reason the server maps to one) and finish_option (which option finished it: code, api, cache, model, claude, parked). pass_to_claude puts a handoff on Claude's fallback list instead of Vishwa's. For submitted, pass every answer that went in; code re-checks written answers, logs them and saves new ones to the answer bank.",
       inputSchema: {
         application_id: z.number().int(),
         worker_token: workerToken,
-        outcome: z.enum(["submitted", "handoff", "skipped", "failed"]).describe("failed = something broke and it was NOT submitted (counts toward the auto-pause)"),
-        answers: z.array(z.object({ question: z.string(), answer: z.string(), source: z.string().describe("standard:*, bank, resume, or written"), answer_id: z.number().int().optional() })).optional(),
+        outcome: z.enum(["submitted", "handoff", "skipped", "failed", "dry_run"]).describe("failed = something broke and it was NOT submitted (counts toward the auto-pause)"),
+        answers: z.array(z.object({ question: z.string(), answer: z.string(), source: z.string().describe("standard:*, bank, resume, template, model, or written"), answer_id: z.number().int().optional() })).optional(),
         confirmation: z.string().optional().describe("Confirmation text or URL from the ATS"),
         reason: z.string().optional(),
+        reason_code: z.enum(REASONS).optional(),
+        finish_option: z.enum(FINISH_OPTIONS).optional(),
+        park_url: z.string().optional().describe("Link to the filled page Vishwa finishes in one step"),
+        pass_to_claude: z.boolean().optional(),
       },
     },
-    async ({ application_id, outcome, answers, confirmation, reason, worker_token }) => transaction(async ({ q, one }) => {
+    async ({ application_id, outcome, answers, confirmation, reason, worker_token, reason_code, finish_option, park_url, pass_to_claude }) => transaction(async ({ q, one }) => {
       const application = await one("SELECT run_id FROM applications WHERE id = $1", [application_id]);
       if (application?.run_id && !(await ownsRun(one, application.run_id, worker_token))) {
         return ok({ stop: true, reason: "Worker no longer owns this run." });
@@ -449,29 +485,34 @@ export function registerAdministratorTools(server: McpServer) {
       if (worker_token && outcome === "submitted" && !confirmation?.trim()) {
         return ok({ refused: true, reason: "A submission receipt is required." });
       }
+      const code = outcome === "submitted" ? null : reason_code ?? reasonCode(reason) ?? (outcome === "handoff" ? "other" : null);
       if (outcome !== "submitted") {
-        await q("UPDATE applications SET status = $2, notes = concat_ws(E'\\n', notes, $3::text), handoff_reason = $4, updated_at = now() WHERE id = $1",
-          [application_id, outcome, reason ?? null, outcome === "handoff" ? reason ?? "needs Vishwa" : null]);
+        const status = outcome === "handoff" && pass_to_claude ? "claude_queue" : outcome;
+        const option = finish_option ?? (outcome === "handoff" && !pass_to_claude ? "parked" : null);
+        await q(`UPDATE applications SET status = $2, notes = concat_ws(E'\\n', notes, $3::text), handoff_reason = $4, reason_code = $5,
+            finish_option = coalesce($6, finish_option), park_url = coalesce($7, park_url), updated_at = now() WHERE id = $1`,
+          [application_id, status, reason ?? null, outcome === "handoff" ? reason ?? code ?? "needs Vishwa" : null, code, option, park_url ?? null]);
         if (outcome === "failed") {
-          const paused = await recordOutcome("failed", reason, one, q);
-          return ok({ recorded: "failed", application_id, paused, next: paused ? "Stop the run now: jamie_admin_finish_run" : "Move to the next job" });
+          const paused = await recordOutcome("failed", reason ?? code ?? undefined, one, q);
+          return ok({ recorded: "failed", application_id, reason_code: code, paused, next: paused ? "Stop the run now: jamie_admin_finish_run" : "Move to the next job" });
         }
         if (app.job_id && outcome === "skipped") await q("UPDATE jobs SET status = 'skipped' WHERE id::text = $1", [app.job_id]);
-        return ok({ recorded: outcome, application_id });
+        return ok({ recorded: status, application_id, reason_code: code });
       }
-      const written = (answers ?? []).filter((a) => a.source === "written");
+      const written = (answers ?? []).filter((a) => ["written", "model", "template"].includes(a.source));
       const nums = await brainNumbers(q);
       const bad = written.map((a) => ({ question: a.question, problems: checkAnswer(a.answer, { brainNumbers: nums }) })).filter((r) => r.problems.length);
       if (bad.length) return ok({ refused: true, reason: "written answers still have problems; this should have been fixed before submitting", bad });
       for (const a of (answers ?? []).filter((x) => !x.source.startsWith("standard:") && x.source !== "resume")) {
         let answerId = a.answer_id ?? null;
-        if (a.source === "written") {
+        if (a.source === "written" && !answerId) {
           const row = await one("INSERT INTO answers (question, answer, question_type, company, approved, reusable, application_id) VALUES ($1,$2,'written_by_autopilot',$3,false,true,$4) RETURNING id", [a.question, a.answer, app.company, application_id]);
           answerId = row.id;
         } else if (answerId) await q("UPDATE answers SET times_used = times_used + 1, updated_at = now() WHERE id = $1", [answerId]);
         await q("INSERT INTO submitted_answers (application_id, question, answer, answer_id) VALUES ($1,$2,$3,$4)", [application_id, a.question, a.answer, answerId]);
       }
-      await q("UPDATE applications SET status = 'submitted', submitted_at = now(), notes = concat_ws(E'\\n', notes, $2::text), updated_at = now() WHERE id = $1", [application_id, confirmation ? `Confirmation: ${confirmation}` : null]);
+      await q("UPDATE applications SET status = 'submitted', submitted_at = now(), finish_option = $3, reason_code = $4, notes = concat_ws(E'\\n', notes, $2::text), updated_at = now() WHERE id = $1",
+        [application_id, confirmation ? `Confirmation: ${confirmation}` : null, finish_option ?? "claude", reason_code ?? null]);
       if (app.job_id) await q("UPDATE jobs SET status = 'applied' WHERE id::text = $1", [app.job_id]);
       await recordOutcome("submitted", undefined, one, q);
       return ok({ submitted: application_id, logged_answers: (answers ?? []).length, written_answers_for_vishwa_to_review: written.length, mass_apps: await massToday(one) });
@@ -481,16 +522,46 @@ export function registerAdministratorTools(server: McpServer) {
   server.registerTool(
     "jamie_admin_report",
     {
-      description: "Administrator: what autopilot did. Submitted applications, the answers it wrote (for Vishwa to read after the fact), and handoffs waiting on her.",
+      description: "Administrator: what autopilot did. Default is compact: counts computed on the server plus active items only (parked jobs waiting on Vishwa, Claude's fallback list). detail true adds every submitted application and written answer.",
+      inputSchema: { days: z.number().int().min(1).max(60).optional(), detail: z.boolean().optional() },
+    },
+    async ({ days, detail }) => {
+      const d = String(days ?? 1);
+      const c = await one(`SELECT count(*) FILTER (WHERE status = 'submitted' AND submitted_at > now() - ($1 || ' days')::interval)::int submitted,
+          count(*) FILTER (WHERE status = 'submitted' AND confirmed_at IS NOT NULL AND submitted_at > now() - ($1 || ' days')::interval)::int confirmed,
+          count(*) FILTER (WHERE status = 'handoff')::int parked, count(*) FILTER (WHERE status = 'claude_queue')::int for_claude
+        FROM applications`, [d]);
+      const parked = await q("SELECT id, company, role, reason_code, coalesce(park_url, apply_url, url) link FROM applications WHERE status = 'handoff' ORDER BY updated_at DESC LIMIT 25");
+      const forClaude = await q("SELECT id, company, role, reason_code FROM applications WHERE status = 'claude_queue' ORDER BY updated_at LIMIT 25");
+      const base = { counts: c, mass_apps_today: await massToday(), paused: await pausedReason(), parked, for_claude: forClaude };
+      if (!detail) return ok(base);
+      const submitted = await q("SELECT id, company, role, resume_used, finish_option, confirmed_at IS NOT NULL confirmed, submitted_at FROM applications WHERE status = 'submitted' AND submitted_at > now() - ($1 || ' days')::interval ORDER BY submitted_at DESC", [d]);
+      const written = await q(`SELECT a.company, s.question, s.answer FROM submitted_answers s JOIN applications a ON a.id = s.application_id
+        JOIN answers w ON w.id = s.answer_id WHERE w.question_type IN ('written_by_autopilot','written_by_model') AND s.approved_at > now() - ($1 || ' days')::interval ORDER BY s.id DESC`, [d]);
+      return ok({ ...base, submitted, written_answers: written });
+    }
+  );
+
+  server.registerTool(
+    "jamie_admin_funnel",
+    {
+      description: "Administrator: the funnel by tier (saved, queued, attempted, submitted, confirmed), which option finished each application, and reason codes. Computed in SQL; no model.",
       inputSchema: { days: z.number().int().min(1).max(60).optional() },
     },
-    async ({ days }) => {
-      const d = days ?? 1;
-      const submitted = await q("SELECT id, company, role, resume_used, tier, submitted_at FROM applications WHERE status = 'submitted' AND submitted_at > now() - ($1 || ' days')::interval ORDER BY submitted_at DESC", [String(d)]);
-      const written = await q(`SELECT a.company, s.question, s.answer FROM submitted_answers s JOIN applications a ON a.id = s.application_id
-        JOIN answers w ON w.id = s.answer_id WHERE w.question_type = 'written_by_autopilot' AND s.approved_at > now() - ($1 || ' days')::interval ORDER BY s.id DESC`, [String(d)]);
-      const handoffs = await q("SELECT id, company, role, url, handoff_reason FROM applications WHERE status = 'handoff' ORDER BY updated_at DESC");
-      return ok({ submitted, written_answers: written, handoffs_waiting_for_vishwa: handoffs, mass_apps_today: await massToday() });
+    async ({ days }) => ok({ days: days ?? 1, tiers: await funnel(days ?? 1) })
+  );
+
+  server.registerTool(
+    "jamie_intake_saved_count",
+    {
+      description: "LinkedIn sync: send the number on the Saved pill before scanning. scan false means the count has not changed since the last full scan, so skip it. After a full scan, call again with scanned true to record the count.",
+      inputSchema: { saved_count: z.number().int().min(0), scanned: z.boolean().optional() },
+    },
+    async ({ saved_count, scanned }) => {
+      const last = await getSetting<number | null>("linkedin_saved_count");
+      if (scanned) { await setSetting("linkedin_saved_count", saved_count); return ok({ recorded: saved_count }); }
+      const known = typeof last === "number";
+      return ok({ scan: !known || last !== saved_count, last_scanned_count: known ? last : null });
     }
   );
 }

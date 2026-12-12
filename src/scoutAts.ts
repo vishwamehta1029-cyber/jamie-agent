@@ -35,7 +35,7 @@ export function detectBoard(url: string): { ats: Ats; token: string } | null {
   return null;
 }
 
-async function getJson(url: string, timeoutMs = 6000): Promise<any | null> {
+export async function getJson(url: string, timeoutMs = 6000): Promise<any | null> {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeoutMs);
   try {

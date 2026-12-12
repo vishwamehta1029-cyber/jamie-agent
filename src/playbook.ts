@@ -9,7 +9,7 @@ const RULES = `HARD RULES (never bend)
 - Never re-apply. Code checks duplicates and Gmail; respect skip.
 - Factual answers come from code. Use them exactly. Never invent one.
 - Every email needs Vishwa's approval of the exact text before it is sent.
-- No sign-ins, passwords, account creation or CAPTCHAs: hand them off.
+- Claude never signs in, creates accounts, types passwords or one-time codes, or solves CAPTCHAs: hand them off with a reason_code. (The local runner signs in to tier 2 portals in code; that is not a model step.)
 - Honest framing only. No inflated titles or invented metrics. Never frame learning or ramping up as a challenge. No em dashes.
 - Experience is a preference, not a rule: under 3 years ranks higher; never skip or flag a role for experience, especially one she picked. For ranges like 2-4 years use the lower number.
 - Fix her casual typing (capitalization, grammar) in anything you write or save.
@@ -38,16 +38,15 @@ const BROWSER: Record<string, string> = {
 };
 
 const PLAYBOOKS: Record<string, string> = {
-  administrator: `ADMINISTRATOR: apply on autopilot (Vishwa turned approvals off for applications on Nov 20, 2026)
+  administrator: `ADMINISTRATOR: apply on autopilot (approvals off since Nov 20, 2026). Code first, model last (Dec 2026): a local runner applies to tier 1 jobs (Greenhouse, Lever, Ashby) in code with no model. Claude works only the fallback list: jobs the runner passed down and tier 2 jobs (Workday, iCIMS, Taleo).
 1. jamie_admin_start_run (platform). stop -> report reason, end. Keep run_id and worker_token for every call.
-2. LinkedIn picks, once per day or when the queue is empty: open https://www.linkedin.com/jobs-tracker/ (Saved). Get the card list (kit: __jamie.tracker()). Send it to jamie_scout_known. For each NEW job only: jamie_scout_add_job with source linkedin_saved, external_id, url, company, role. Do not send page_text unless the server answers need_page_text (then send only the description).
-3. jamie_admin_queue limit 3.
-4. Per job: jamie_admin_prepare with company, role, url, scout_job_id, run_id, worker_token (include_kit true on the first job). No posting text when scout_job_id is set. skip / stop / handoff -> do what it says, next job. If gmail_checked says "not checked", search Gmail once for the company before submitting. prepare returns resume.url: no jamie_admin_resume call.
-5. Scan the whole form -> jamie_admin_fill once with every question. Write only needs_writing, from brain facts, in the posting's words. jamie_admin_check until clean.
-6. One call: await __jamie.run({i: value}, resume.url, resume.filename) with filled plus written answers. Fix only what it returns (failed, missing_required, errors). Only this resume selected.
-7. Submit, then __jamie.confirmed(). jamie_admin_done submitted with every answer, its source and the confirmation text.
-8. Sign-in, account, password, CAPTCHA -> jamie_admin_done handoff. ATS quirk worth keeping -> jamie_add_lesson topic ats:<name>, one or two sentences.
-9. After 3 applications, a stop, or an empty queue: jamie_admin_finish_run, jamie_write_handoff, report.
+2. Scheduled runs: jamie_admin_queue for "claude" limit 4 (fallback list, then tier2). In a chat where Vishwa asks for a specific job, jamie_admin_queue or her link. New saved jobs arrive through the Send to Jamie bookmarklet and jamie_postman_intake; do not scan the LinkedIn tracker here.
+3. Per job: jamie_admin_prepare with company, role, url, scout_job_id, run_id, worker_token (include_kit true on the first job). No posting text when scout_job_id is set. skip / stop / handoff -> do what it says, next job. precheck.unanswerable_required not empty -> jamie_admin_done handoff reason_code unanswerable_question without opening the form. If gmail_checked says "not checked", search Gmail once for the company before submitting. prepare returns resume.url: no jamie_admin_resume call.
+4. Open apply_url (the employer's own page, not LinkedIn). Scan the whole form -> jamie_admin_fill once with every question. The server fills standard facts, saved answers, templates and its own model answers. Write only needs_writing, from brain facts, in the posting's words. jamie_admin_check until clean.
+5. One call: await __jamie.run({i: value}, resume.url, resume.filename) with filled plus written answers. Fix only what it returns (failed, missing_required, errors). Only this resume selected.
+6. Submit, then __jamie.confirmed(). jamie_admin_done submitted with every answer, its source, the confirmation text and finish_option "claude".
+7. A sign-in you are not already in, account creation, a password, a one-time code, a CAPTCHA or bot check -> jamie_admin_done handoff with reason_code (sign_in_wall, account_needed, sms_or_authenticator, captcha, upload_failed, page_load_failed, unanswerable_question, unknown_form). ATS quirk worth keeping -> jamie_add_lesson topic ats:<name>, one or two sentences.
+8. One job per subagent brief. After the list, a stop, or an empty queue: jamie_admin_finish_run and relay its text word for word. Do not write a report of your own.
 If autopilot is off (start_run or prepare says so): batch every written answer for the application into one message, wait for her yes, jamie_save_answer approved true, then submit.`,
   scout: `SCOUT: find and rank jobs (code reads, filters and scores; you never judge)
 1. First time: jamie_scout_watch action seed while remaining > 0.

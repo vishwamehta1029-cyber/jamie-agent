@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex"><title>Send to Jamie</title>
+<style>body{font:15px/1.5 -apple-system,system-ui,sans-serif;max-width:520px;margin:40px auto;padding:0 16px;color:#222}
+code{background:#f3f3f3;padding:1px 4px;border-radius:3px}.ok{color:#176b2c}.err{color:#a11}input{width:100%;padding:6px;font:inherit}</style></head>
+<body><h2>Send to Jamie</h2><p id="msg">Reading the job...</p>
+<script>
+// Opened by the "Send to Jamie" bookmarklet with the LinkedIn job in the URL fragment (never sent to any server
+// except Jamie's /api/intake on this same origin). INTAKE_SECRET is kept in this page's localStorage only.
+(async () => {
+  const msg = document.getElementById("msg");
+  const say = (t, cls) => { msg.textContent = t; msg.className = cls || ""; };
+  let job;
+  try { job = JSON.parse(decodeURIComponent(location.hash.slice(1))); } catch { return say("No job in the link. Use the bookmarklet on a LinkedIn job page.", "err"); }
+  history.replaceState(null, "", location.pathname);
+  let secret = null;
+  try { secret = localStorage.getItem("jamie_intake_secret"); } catch {}
+  if (!secret) {
+    secret = prompt("Paste INTAKE_SECRET once (kept in this browser only):") || "";
+    if (secret.length < 32) return say("INTAKE_SECRET must be at least 32 characters.", "err");
+    try { localStorage.setItem("jamie_intake_secret", secret); } catch {}
+  }
+  const r = await fetch("/api/intake", { method: "POST", headers: { authorization: "Bearer " + secret, "content-type": "application/json" },
+    body: JSON.stringify({ source: "linkedin_saved", jobs: [{ ...job, tab: "Saved" }] }) }).catch(() => null);
+  const j = r ? await r.json().catch(() => ({})) : {};
+  if (r && r.status === 401) { try { localStorage.removeItem("jamie_intake_secret"); } catch {} return say("INTAKE_SECRET was rejected. Click the bookmarklet again to re-enter it.", "err"); }
+  if (!r || !j.ok) return say("Couldn't send: " + (j.error || (r ? "HTTP " + r.status : "network error")), "err");
+  say(j.inserted ? `Queued: ${job.title} at ${job.company}.` : `Already queued: ${job.title} at ${job.company}.`, "ok");
+  setTimeout(() => window.close(), 1800);
+})();
+</script></body></html>

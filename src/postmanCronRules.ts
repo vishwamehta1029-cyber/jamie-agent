@@ -222,6 +222,8 @@ export const intakeJob = z.object({
   company_url: z.string().max(2000).optional().nullable(),
   description: z.string().max(40_000).optional().nullable(),
   tab: z.string().max(40).optional().nullable(),
+  // false = Administrator only (a saved job without Vishwa's "jamie" note). Default true: Administrator and Postman.
+  postman: z.boolean().optional(),
 });
 export const intakeBody = z.object({ source: z.literal("linkedin_saved").optional(), jobs: z.array(intakeJob).min(1).max(500) });
 
@@ -233,7 +235,7 @@ export function linkedinJobId(id?: string | number | null, url?: string | null):
   return u.match(/linkedin\.com\/jobs\/view\/(?:[^/?#]*-)?(\d{6,})/)?.[1] ?? u.match(/[?&]currentJobId=(\d{6,})/)?.[1] ?? null;
 }
 
-export type IntakeRow = { external_id: string; url: string; company: string; role: string; location: string | null; company_url: string | null; description: string | null };
+export type IntakeRow = { external_id: string; url: string; company: string; role: string; location: string | null; company_url: string | null; description: string | null; postman: boolean };
 
 /** Validate and normalize a sync payload. Rows from any tab other than Saved are refused. */
 export function parseIntake(body: unknown): { rows: IntakeRow[]; rejected: { index: number; reason: string }[] } | { error: string } {
@@ -251,7 +253,7 @@ export function parseIntake(body: unknown): { rows: IntakeRow[]; rejected: { ind
     const clean = (s: string) => s.replace(/\s+/g, " ").trim();
     rows.push({
       external_id: id, url: `https://www.linkedin.com/jobs/view/${id}/`, company: clean(j.company), role: clean(j.title),
-      location: j.location ? clean(j.location) : null, company_url: j.company_url ?? null, description: j.description?.trim() || null,
+      location: j.location ? clean(j.location) : null, company_url: j.company_url ?? null, description: j.description?.trim() || null, postman: j.postman !== false,
     });
   });
   return { rows, rejected };

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Jamie runner: 09:50, 13:50, 19:50 local time, 24 minutes before each Claude routine run (10:14, 14:14, 20:14),
+     which then works only the fallback list. If the Mac is asleep at a start time, launchd runs the job once
+     when it wakes (StartCalendarInterval behavior; see `man launchd.plist`). Install: runner/install.sh -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.jamie.runner</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string><string>-lc</string>
+    <string>cd "__REPO__/runner" &amp;&amp; node jamie-runner.mjs</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <array>
+    <dict><key>Hour</key><integer>9</integer><key>Minute</key><integer>50</integer></dict>
+    <dict><key>Hour</key><integer>13</integer><key>Minute</key><integer>50</integer></dict>
+    <dict><key>Hour</key><integer>19</integer><key>Minute</key><integer>50</integer></dict>
+  </array>
+  <key>StandardOutPath</key><string>__HOME__/Library/Logs/jamie-runner.log</string>
+  <key>StandardErrorPath</key><string>__HOME__/Library/Logs/jamie-runner.log</string>
+  <key>ProcessType</key><string>Interactive</string>
+</dict>
+</plist>
