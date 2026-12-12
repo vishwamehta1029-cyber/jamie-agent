@@ -282,6 +282,26 @@
     {
       "path": "/api/entrepreneur",
       "schedule": "37 3 * * *"
+    },
+    {
+      "path": "/api/admin",
+      "schedule": "5 19 * * *"
+    },
+    {
+      "path": "/api/admin",
+      "schedule": "5 23 * * *"
+    },
+    {
+      "path": "/api/admin",
+      "schedule": "5 5 * * *"
+    },
+    {
+      "path": "/api/admin",
+      "schedule": "35 6 * * *"
+    },
+    {
+      "path": "/api/admin",
+      "schedule": "5 15 * * *"
     }
   ]
 }

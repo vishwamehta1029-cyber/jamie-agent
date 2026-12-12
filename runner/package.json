@@ -1,0 +1,13 @@
+{
+  "name": "jamie-runner",
+  "private": true,
+  "type": "module",
+  "description": "Local Playwright runner for Jamie auto-apply (tier 1 ATS, no model). Not deployed to Vercel.",
+  "scripts": {
+    "start": "node jamie-runner.mjs",
+    "dry-run": "node jamie-runner.mjs --dry-run"
+  },
+  "dependencies": {
+    "playwright": "1.66.0"
+  }
+}

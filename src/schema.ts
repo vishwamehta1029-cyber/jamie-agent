@@ -559,4 +559,55 @@ ALTER TABLE postman_orgs ADD COLUMN IF NOT EXISTS employees INT;
 INSERT INTO settings (key, value) VALUES ('postman_small_company_employees', '200') ON CONFLICT (key) DO NOTHING;
 INSERT INTO settings (key, value) VALUES ('postman_small_company_people', '10') ON CONFLICT (key) DO NOTHING;
 INSERT INTO settings (key, value) VALUES ('postman_cron_lock', '{"until": "1970-01-01T00:00:00Z"}') ON CONFLICT (key) DO NOTHING;
+
+-- Auto-apply, code first (Dec 2026): which option finished each application, reason codes, form plan cache,
+-- encrypted portal credentials, confirmation emails, model usage.
+ALTER TABLE applications ADD COLUMN IF NOT EXISTS ats_tier INT;
+ALTER TABLE applications ADD COLUMN IF NOT EXISTS finish_option TEXT;
+ALTER TABLE applications ADD COLUMN IF NOT EXISTS reason_code TEXT;
+ALTER TABLE applications ADD COLUMN IF NOT EXISTS confirmed_at TIMESTAMPTZ;
+ALTER TABLE applications ADD COLUMN IF NOT EXISTS confirmation_source TEXT;
+ALTER TABLE applications ADD COLUMN IF NOT EXISTS form_plan_key TEXT;
+ALTER TABLE applications ADD COLUMN IF NOT EXISTS park_url TEXT;
+ALTER TABLE applications ADD COLUMN IF NOT EXISTS apply_url TEXT;
+ALTER TABLE admin_runs ADD COLUMN IF NOT EXISTS dry_run BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE INDEX IF NOT EXISTS applications_unconfirmed_idx ON applications (submitted_at) WHERE status = 'submitted' AND confirmed_at IS NULL;
+CREATE TABLE IF NOT EXISTS form_plans (
+  key TEXT PRIMARY KEY,
+  ats TEXT NOT NULL,
+  labels TEXT[] NOT NULL,
+  plan JSONB NOT NULL,
+  hits INT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS portal_credentials (
+  id SERIAL PRIMARY KEY,
+  employer TEXT NOT NULL,
+  ats TEXT NOT NULL,
+  portal_url TEXT NOT NULL,
+  host TEXT NOT NULL,
+  username TEXT NOT NULL,
+  password_box TEXT NOT NULL,
+  password_variant INT NOT NULL DEFAULT 0,
+  verified BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  last_login_at TIMESTAMPTZ,
+  UNIQUE (host, username)
+);
+CREATE TABLE IF NOT EXISTS admin_model_usage (
+  id SERIAL PRIMARY KEY,
+  application_id INT,
+  question TEXT,
+  model TEXT,
+  input_tokens INT,
+  output_tokens INT,
+  outcome TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+INSERT INTO settings (key, value) VALUES ('admin_model_answers', 'true') ON CONFLICT (key) DO NOTHING;
+INSERT INTO settings (key, value) VALUES ('admin_reuse_unapproved_answers', 'true') ON CONFLICT (key) DO NOTHING;
+INSERT INTO settings (key, value) VALUES ('admin_confirm_min_sample', '10') ON CONFLICT (key) DO NOTHING;
+INSERT INTO settings (key, value) VALUES ('admin_confirm_min_rate', '0.3') ON CONFLICT (key) DO NOTHING;
+INSERT INTO settings (key, value) VALUES ('linkedin_saved_count', 'null') ON CONFLICT (key) DO NOTHING;
 `;

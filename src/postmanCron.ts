@@ -43,13 +43,13 @@ export async function releaseLease(holder: string) {
 // ---------- Notify: digest and alerts go to GMAIL_SENDER only, never into sends ----------
 
 /** Sends one plain email to the owner's own mailbox, once per key. Not written to sends: never counts toward caps or the bounce streak. */
-export async function notifyOwner(mailbox: Mailbox, kind: string, key: string, subject: string, text: string) {
+export async function notifyOwner(mailbox: Mailbox, kind: string, key: string, subject: string, text: string, fromName = "Jamie Postman") {
   const to = normEmail(process.env.GMAIL_SENDER ?? "");
   if (!to || to !== mailbox.sender) throw new Error("notify: GMAIL_SENDER does not match the verified mailbox");
   const claimed = await one("INSERT INTO postman_notifications (kind, key, subject) VALUES ($1,$2,$3) ON CONFLICT (key) DO NOTHING RETURNING id", [kind, key, subject]);
   if (!claimed) return { sent: false, reason: "already sent" };
   const html = `<pre style="font-family:Menlo,Consolas,monospace;font-size:13px;white-space:pre-wrap">${text.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</pre>`;
-  const raw = buildMime({ from: `Jamie Postman <${to}>`, to, subject, text, html });
+  const raw = buildMime({ from: `${fromName} <${to}>`, to, subject, text, html });
   const r = await postmanIO.gmail(mailbox.token, "messages/send", { method: "POST", body: JSON.stringify({ raw }) });
   // A failed send frees the key so the next tick retries it.
   if (r.status !== 200 || !r.json?.id) await q("DELETE FROM postman_notifications WHERE id = $1", [claimed.id]);

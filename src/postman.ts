@@ -212,19 +212,27 @@ async function counts(campaignId: number) {
   return Object.fromEntries((rows as any[]).map((r) => [r.status, r.n]));
 }
 
-export async function postmanStatus() {
-  const rows = await q(`SELECT c.id, c.company, c.role, c.status, c.stop_reason,
+/** Open campaigns with totals computed here, so callers never add up rows. detail adds every recent row. */
+export async function postmanStatus(detail = false) {
+  const rows = (await q(`SELECT c.id, c.company, c.role, c.status, c.stop_reason,
       count(p.*) FILTER (WHERE p.status = 'sent')::int sent,
       count(p.*) FILTER (WHERE p.status = 'bounced')::int bounced,
       count(p.*) FILTER (WHERE p.status = 'approved')::int to_send,
       count(p.*) FILTER (WHERE p.status = 'picked')::int awaiting_approval
     FROM postman_campaigns c LEFT JOIN postman_people p ON p.campaign_id = c.id
     WHERE c.status NOT IN ('done','stopped') OR c.updated_at > now() - interval '2 days'
-    GROUP BY c.id ORDER BY c.updated_at DESC LIMIT 20`);
+    GROUP BY c.id ORDER BY c.updated_at DESC LIMIT 50`)) as any[];
+  const sum = (k: string) => rows.reduce((n, r) => n + Number(r[k] ?? 0), 0);
+  const closed = (r: any) => ["done", "stopped"].includes(r.status);
   return {
-    waiting_for_vishwa: (rows as any[]).filter((r) => ["review", "needs_vishwa"].includes(r.status)),
-    sending: (rows as any[]).filter((r) => ["approved", "sending"].includes(r.status)),
-    recent: rows,
+    totals: {
+      campaigns: rows.length, sent: sum("sent"), bounced: sum("bounced"), to_send: sum("to_send"), awaiting_approval: sum("awaiting_approval"),
+      finding: rows.filter((r) => r.status === "finding").length, done: rows.filter((r) => r.status === "done").length, stopped: rows.filter((r) => r.status === "stopped").length,
+    },
+    waiting_for_vishwa: rows.filter((r) => ["review", "needs_vishwa"].includes(r.status)).map((r) => ({ id: r.id, company: r.company, role: r.role, status: r.status })),
+    active: rows.filter((r) => !closed(r)).map((r) => ({ id: r.id, company: r.company, status: r.status, sent: r.sent, to_send: r.to_send, bounced: r.bounced })),
+    short: rows.filter((r) => closed(r) && r.sent < 10).map((r) => ({ id: r.id, company: r.company, status: r.status, sent: r.sent, stop_reason: r.stop_reason })),
+    ...(detail ? { recent: rows } : {}),
   };
 }
 
@@ -561,12 +569,13 @@ export function registerPostmanTools(server: McpServer) {
     "jamie_postman_intake",
     {
       description:
-        "Postman: queue LinkedIn saved jobs that Vishwa tagged with a 'jamie' note (Saved tab only). Upserts by LinkedIn job id as source linkedin_saved; jobs already known are not added again. Use it for the daily sync; it never sends email.",
+        "Intake for LinkedIn saved jobs (Saved tab only). Every job goes to Administrator's apply queue; jobs Vishwa tagged with a 'jamie' note (postman true, the default) also go to Postman. Upserts by LinkedIn job id as source linkedin_saved; jobs already known are not added again. It never sends email.",
       inputSchema: {
         jobs: z.array(z.object({
           job_id: z.string().describe("LinkedIn job id, the number in linkedin.com/jobs/view/<id>"),
           title: z.string(), company: z.string(), location: z.string().optional(),
-        })).min(1).max(100),
+          postman: z.boolean().optional().describe("false for a saved job without the 'jamie' note: apply only, no outreach"),
+        })).min(1).max(200),
       },
     },
     async ({ jobs }) => ok(await ingestSavedJobs({ source: "linkedin_saved", jobs: jobs.map((j) => ({ ...j, tab: "Saved" })) }))
@@ -894,11 +903,11 @@ export function registerPostmanTools(server: McpServer) {
   server.registerTool(
     "jamie_postman_status",
     {
-      description: "Postman: one campaign's people and progress, or every open campaign if no id. Use it to show Vishwa where outreach stands.",
-      inputSchema: { campaign_id: z.number().int().optional() },
+      description: "Postman: one campaign's people and progress, or (no id) totals computed on the server plus active campaigns only. detail true adds every recent campaign row.",
+      inputSchema: { campaign_id: z.number().int().optional(), detail: z.boolean().optional() },
     },
-    async ({ campaign_id }) => {
-      if (!campaign_id) return ok(await postmanStatus());
+    async ({ campaign_id, detail }) => {
+      if (!campaign_id) return ok(await postmanStatus(detail ?? false));
       await syncBounces(campaign_id);
       const c = await one("SELECT * FROM postman_campaigns WHERE id = $1", [campaign_id]);
       if (!c) return ok({ refused: true, reason: "no such campaign" });

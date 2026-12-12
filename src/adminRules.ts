@@ -166,10 +166,15 @@ export function checkAnswer(text: string, opts: { brainNumbers: Set<string>; max
 }
 
 /** Where the resume goes on each ATS, and the known stoppers. */
-export const ATS_PLAYBOOK: Record<string, { resume: string; notes: string[]; handoff?: string }> = {
-  greenhouse: { resume: 'input[type=file] inside the "Resume/CV" block (id often "resume")', notes: ["Cover letter: use the 'Enter manually' option and paste the portfolio link", "Custom questions sit under 'Additional questions'", "EEO block is at the bottom and optional"] },
-  lever: { resume: 'input[type=file][name="resume"] ("Attach resume/CV")', notes: ["Lever parses the resume and pre-fills name, email, phone: check them", "'Additional information' is free text; put the portfolio link there"] },
-  ashby: { resume: 'input[type=file] under "Resume"', notes: ["Ashby autofills from the resume after upload; wait for it, then overwrite with the standard answers", "Yes/No questions are buttons, not selects"] },
+// submit: CSS selector (Playwright syntax) of the final submit button; form: how to reach the form from the posting URL.
+// The runner reads these; anything else on the page is "unknown form" and the job is passed on, never guessed.
+export const ATS_PLAYBOOK: Record<string, { resume: string; notes: string[]; handoff?: string; submit?: string; form?: string }> = {
+  greenhouse: { resume: 'input[type=file] inside the "Resume/CV" block (id often "resume")', notes: ["Cover letter: use the 'Enter manually' option and paste the portfolio link", "Custom questions sit under 'Additional questions'", "EEO block is at the bottom and optional"],
+    submit: 'button[type=submit]:has-text("Submit"), #submit_app', form: "inline on the posting page (job-boards.greenhouse.io); older boards.greenhouse.io embeds the same form" },
+  lever: { resume: 'input[type=file][name="resume"] ("Attach resume/CV")', notes: ["Lever parses the resume and pre-fills name, email, phone: check them", "'Additional information' is free text; put the portfolio link there"],
+    submit: 'button#btn-submit, button[type=submit]:has-text("Submit application")', form: "posting URL + /apply" },
+  ashby: { resume: 'input[type=file] under "Resume"', notes: ["Ashby autofills from the resume after upload; wait for it, then overwrite with the standard answers", "Yes/No questions are buttons, not selects"],
+    submit: 'button.ashby-application-form-submit-button, button[type=submit]:has-text("Submit Application")', form: "posting URL + /application" },
   workday: { resume: "My Experience step, 'Select files'", notes: [], handoff: "Workday needs an account sign-in; hand to Vishwa" },
   icims: { resume: "upload step after sign-in", notes: [], handoff: "iCIMS needs an account; hand to Vishwa" },
   taleo: { resume: "upload step after sign-in", notes: [], handoff: "Taleo needs an account; hand to Vishwa" },
