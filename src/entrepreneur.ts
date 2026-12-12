@@ -414,19 +414,32 @@ export async function loadTemplate(): Promise<{ template: string; card: string }
 
 // ---------- 8. Gmail ----------
 
-export async function gmailToken(): Promise<string> {
+export async function gmailToken(refreshToken = process.env.GMAIL_REFRESH_TOKEN): Promise<string> {
   const r = await fetchText("https://oauth2.googleapis.com/token", 15000, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
       client_id: process.env.GMAIL_CLIENT_ID!, client_secret: process.env.GMAIL_CLIENT_SECRET!,
-      refresh_token: process.env.GMAIL_REFRESH_TOKEN!, grant_type: "refresh_token",
+      refresh_token: refreshToken!, grant_type: "refresh_token",
     }).toString(),
   });
   let j: any = {};
   try { j = JSON.parse(r.text); } catch { /* ignore */ }
   if (r.status !== 200 || !j.access_token) throw new Error(`Gmail token refresh failed (HTTP ${r.status}${j.error ? `, ${j.error}` : ""})`);
   return j.access_token;
+}
+
+/**
+ * Mailboxes to read for application mail. Applications are filled with the brain's email (fact 24,
+ * vishwamehta1029@gmail.com) while GMAIL_REFRESH_TOKEN is the sending account (vishwamehta1011@gmail.com).
+ * GMAIL_APPLY_REFRESH_TOKEN (read-only token for the application inbox) is read first, then the sending inbox,
+ * which also holds older applications made with that address. Without it, set up Gmail forwarding instead.
+ */
+export function applyMailboxes(env = process.env): { name: string; refresh: string }[] {
+  const out: { name: string; refresh: string }[] = [];
+  if (env.GMAIL_APPLY_REFRESH_TOKEN) out.push({ name: env.JAMIE_APPLY_EMAIL ?? "application inbox", refresh: env.GMAIL_APPLY_REFRESH_TOKEN });
+  if (env.GMAIL_REFRESH_TOKEN && env.GMAIL_REFRESH_TOKEN !== env.GMAIL_APPLY_REFRESH_TOKEN) out.push({ name: env.GMAIL_SENDER ?? "sending inbox", refresh: env.GMAIL_REFRESH_TOKEN });
+  return out;
 }
 
 export async function gmail(token: string, path: string, init: RequestInit = {}) {
