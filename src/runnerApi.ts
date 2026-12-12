@@ -10,7 +10,7 @@ import { z } from "zod";
 import { buildServer } from "./server.js";
 import { portalCredential, credentialResult, findEmailCode, type GmailIO } from "./adminAuto.js";
 import { plusAddress } from "./autoApply.js";
-import { gmailToken, gmail } from "./entrepreneur.js";
+import { gmailToken, gmail, applyMailboxes } from "./entrepreneur.js";
 
 export const RUNNER_TOOLS = new Set([
   "jamie_admin_start_run", "jamie_admin_queue", "jamie_admin_prepare", "jamie_admin_fill", "jamie_admin_check",
@@ -34,7 +34,12 @@ const body = z.discriminatedUnion("op", [
   z.object({ op: z.literal("whoami") }),
 ]);
 
-export const gmailIO: GmailIO = { token: () => gmailToken(), get: (t, p) => gmail(t, p) };
+/** One GmailIO per application mailbox (application inbox first). */
+export function gmailIOs(env = process.env): GmailIO[] {
+  return applyMailboxes(env).map((m) => ({ token: () => gmailToken(m.refresh), get: (t: string, p: string) => gmail(t, p) }));
+}
+/** The first application mailbox: where portal codes arrive. */
+export const gmailIO: GmailIO = { token: () => gmailToken(applyMailboxes()[0]?.refresh), get: (t, p) => gmail(t, p) };
 
 let client: Client | null = null;
 export async function toolClient(): Promise<Client> {
@@ -64,6 +69,7 @@ export async function runnerOp(raw: unknown, env = process.env, io: GmailIO = gm
   if (b.op === "tool") return callTool(b.name, b.args);
   if (b.op === "credential") return { status: 200, json: await portalCredential({ ...b, username: env.JAMIE_PORTAL_EMAIL }, env) };
   if (b.op === "credential_result") return { status: 200, json: await credentialResult(b.id, b.ok) };
+  if (!applyMailboxes(env).length) return { status: 200, json: { error: "no Gmail token on the server" } };
   const to = env.JAMIE_PORTAL_EMAIL ?? plusAddress(env.JAMIE_APPLY_EMAIL ?? "vishwamehta1029@gmail.com");
   return { status: 200, json: await findEmailCode({ to, from_domain: b.from_domain, since_ms: b.since_ms }, io) };
 }

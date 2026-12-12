@@ -10,7 +10,7 @@ import { buildModel, renderPdf } from "./stylistResume.js";
 import { extractSalary } from "./scoutParse.js";
 import { resumeLink } from "./links.js";
 import { KIT } from "./kit.js";
-import { gmailToken, gmail } from "./entrepreneur.js";
+import { gmailToken, gmail, applyMailboxes } from "./entrepreneur.js";
 import {
   pickVariant, salaryFor, checkAnswer, detectAts, normRole,
   ATS_PLAYBOOK, RESUME_FILES, type Variant, type Question,
@@ -37,17 +37,22 @@ async function massToday(find = one): Promise<{ used: number; cap: number }> {
 // Past application confirmations or outreach to this company, checked with the server's own Gmail
 // connection so the model doesn't run (and read) a Gmail search for every job.
 async function gmailPrior(company: string): Promise<{ checked: boolean; confirmations?: number; outreach?: number; sample?: string[] }> {
-  if (!process.env.GMAIL_REFRESH_TOKEN) return { checked: false };
+  // Every application mailbox (the application inbox and the sending inbox): a past application can be in either.
+  const boxes = applyMailboxes();
+  if (!boxes.length) return { checked: false };
   try {
-    const token = await gmailToken();
     const name = company.replace(/["()]/g, " ").replace(/\s+/g, " ").trim();
-    const count = async (query: string) => {
-      const r = await gmail(token, `messages?maxResults=3&q=${encodeURIComponent(query)}`);
-      if (r.status !== 200) throw new Error(`Gmail HTTP ${r.status}`);
-      return (r.json?.messages ?? []).length as number;
-    };
-    const confirmations = await count(confirmationQuery(name));
-    const outreach = await count(`in:sent "${name}" newer_than:365d`);
+    let confirmations = 0, outreach = 0;
+    for (const box of boxes) {
+      const token = await gmailToken(box.refresh);
+      const count = async (query: string) => {
+        const r = await gmail(token, `messages?maxResults=3&q=${encodeURIComponent(query)}`);
+        if (r.status !== 200) throw new Error(`Gmail HTTP ${r.status}`);
+        return (r.json?.messages ?? []).length as number;
+      };
+      confirmations += await count(confirmationQuery(name));
+      outreach += await count(`in:sent "${name}" newer_than:365d`);
+    }
     return { checked: true, confirmations, outreach };
   } catch {
     return { checked: false };

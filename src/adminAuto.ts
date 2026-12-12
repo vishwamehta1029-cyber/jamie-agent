@@ -328,7 +328,7 @@ export async function adminDigest(query: Q = dbq) {
   lines.push("", `Server model calls: ${model?.n ?? 0} (${model?.t ?? 0} tokens)`);
   const conf = (await query(`SELECT count(*) FILTER (WHERE confirmed_at IS NOT NULL)::int c, count(*)::int n FROM applications
     WHERE status = 'submitted' AND submitted_at > now() - interval '7 days'`))[0] as any;
-  if (conf?.n >= 5 && !conf.c) lines.push(`Setup check: none of ${conf.n} submissions this week matched a confirmation email. The server reads ${process.env.GMAIL_SENDER ?? "its Gmail"}; applications use the email in the brain. The confirmation auto-pause stays off until one matches.`);
+  if (conf?.n >= 5 && !conf.c) lines.push(`Setup check: none of ${conf.n} submissions this week matched a confirmation email. Applications use ${process.env.JAMIE_APPLY_EMAIL ?? "vishwamehta1029@gmail.com"}; the server reads ${process.env.GMAIL_APPLY_REFRESH_TOKEN ? "that inbox and " : ""}${process.env.GMAIL_SENDER ?? "its sending inbox"}. Set GMAIL_APPLY_REFRESH_TOKEN or forward that inbox (docs/auto-apply.md). The confirmation auto-pause stays off until one matches.`);
   if (parked.length) { lines.push("", "Parked for you (one step each):"); for (const p of parked) lines.push(`- ${p.company}: ${p.role} [${p.reason_code ?? "other"}] ${p.link ?? ""}`); }
   const paused = await getSetting<string | null>("admin_paused_reason");
   if (paused && paused !== "null") lines.unshift(`PAUSED: ${paused}`, "");

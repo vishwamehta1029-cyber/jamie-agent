@@ -9,17 +9,18 @@ import { routeJob, scanConfirmations, maybeAutoPause, missedRunCheck, adminDiges
 import { postmanMailbox } from "./postman.js";
 import { notifyOwner } from "./postmanCron.js";
 import { pacificParts } from "./postmanCronRules.js";
-import { gmailIO } from "./runnerApi.js";
+import { gmailIOs } from "./runnerApi.js";
+import { applyMailboxes } from "./entrepreneur.js";
 
-export async function runAdminCron(opts: { now?: Date; budgetMs?: number; io?: typeof gmailIO } = {}) {
+export async function runAdminCron(opts: { now?: Date; budgetMs?: number; ios?: ReturnType<typeof gmailIOs> } = {}) {
   const now = opts.now ?? new Date();
   const deadline = Date.now() + (opts.budgetMs ?? 45000);
-  const io = opts.io ?? gmailIO;
+  const ios = opts.ios ?? gmailIOs();
   const report: Record<string, unknown> = { at: now.toISOString() };
   const step = async (name: string, fn: () => Promise<unknown>) => {
     try { report[name] = await fn(); } catch (e) { report[name] = { error: e instanceof Error ? e.message.slice(0, 200) : String(e) }; }
   };
-  const hasGmail = !!process.env.GMAIL_REFRESH_TOKEN;
+  const hasGmail = !!process.env.GMAIL_REFRESH_TOKEN; // notifications go out from the sending inbox
 
   await step("route", async () => {
     const jobs = (await q(`SELECT id, company, role, url, location, extracted FROM jobs
@@ -35,7 +36,11 @@ export async function runAdminCron(opts: { now?: Date; budgetMs?: number; io?: t
     }
     return out;
   });
-  if (hasGmail) await step("confirmations", () => scanConfirmations(io));
+  if (ios.length) await step("confirmations", async () => {
+    const out: unknown[] = [];
+    for (const io of ios) out.push(await scanConfirmations(io));
+    return { mailboxes: applyMailboxes().map((m) => m.name), results: out };
+  });
   await step("auto_pause", () => maybeAutoPause());
   const p = pacificParts(now);
   if (hasGmail) {
