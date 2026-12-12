@@ -20,7 +20,7 @@ Every step uses the first of: (1) code or SQL, (2) a public API call, (3) a save
 | Free text nothing above can answer | One server model call from brain facts, checked, saved to the bank |
 | Filling and submitting tier 1 forms, resume attach, confirmation | Local runner (Playwright, no model) |
 | Tier 2 sign-in, account creation, email codes | Local runner, opt-in (`RUNNER_TIER2=1`) |
-| Jobs the runner passed down, tier 2 without the runner | Claude in Chrome, one job per brief |
+| Jobs the runner passed down, tier 2 and 3, and tier 1 while the runner is offline (no run in 24 hours) | Claude in Chrome, one job per brief |
 | Confirmation emails, funnel, auto-pause, missed-run alert, daily digest | Code (admin cron) |
 
 ## 2. Resume upload (hard-coded)

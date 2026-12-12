@@ -248,19 +248,30 @@ export function registerAdministratorTools(server: McpServer) {
   server.registerTool(
     "jamie_admin_queue",
     {
-      description: "Administrator: the next jobs to apply to, ordered by tier (1 Greenhouse/Lever/Ashby, 2 Workday/iCIMS/Taleo, 3 unknown), then Vishwa's LinkedIn saved picks, then fit. Duplicates removed in code; each comes with tier, ATS and the employer's own apply_url when found. for \"claude\" returns only the fallback list: jobs the local runner passed down and tier 2 jobs.",
+      description: "Administrator: the next jobs to apply to, ordered by tier (1 Greenhouse/Lever/Ashby, 2 Workday/iCIMS/Taleo, 3 unknown), then Vishwa's LinkedIn saved picks, then fit. Duplicates removed in code; each comes with tier, ATS and the employer's own apply_url when found. for \"claude\" returns the fallback list: jobs the local runner passed down, then tier 2 and 3 (plus tier 1 when the runner has not run in 24 hours, runner_offline true). Work fallback first, then queue.",
       inputSchema: { limit: z.number().int().min(1).max(50).optional(), for: z.enum(["runner", "claude", "any"]).optional(), max_tier: z.number().int().min(1).max(3).optional() },
     },
     async ({ limit, for: who, max_tier }) => {
       const want = limit ?? 10;
       if (who === "claude") {
+        // Claude's fallback list: jobs the runner passed down, then tier 2 and 3 (the runner can't do them).
+        // If the runner has not run in 24 hours (not installed, Mac off), tier 1 comes back to Claude too.
         const passed = await q(`SELECT a.id application_id, a.company, a.role, coalesce(a.apply_url, a.url) url, a.ats, a.ats_tier tier, a.reason_code, a.job_id
           FROM applications a WHERE a.status = 'claude_queue' ORDER BY a.updated_at LIMIT $1`, [want]);
-        const left = want - passed.length;
-        const tier2 = left > 0 ? (await q(`SELECT id, company, role, url, extracted, fit_score, source FROM jobs WHERE status IN ('shortlisted','handed_off') OR (source = 'linkedin_saved' AND status = 'saved') ORDER BY id LIMIT 200`) as any[])
-          .map((j) => ({ ...j, ...jobTier(j) })).filter((j) => j.tier === 2).slice(0, left) : [];
+        const runnerAlive = !!(await one("SELECT 1 FROM admin_runs WHERE worker_platform = 'runner' AND NOT dry_run AND started_at > now() - interval '24 hours' LIMIT 1"));
+        const rest: any[] = [];
+        if (passed.length < want) {
+          const all = (await q(`SELECT id, company, role, url, extracted, fit_score, source, resume FROM jobs WHERE status IN ('shortlisted','handed_off') OR (source = 'linkedin_saved' AND status = 'saved') LIMIT 400`)) as any[];
+          const ordered = queueOrder(all.map((j) => ({ ...j, ...jobTier(j), saved: j.source === "linkedin_saved", fit: j.fit_score == null ? null : Number(j.fit_score) })))
+            .filter((j) => j.tier >= 2 || !runnerAlive);
+          for (const j of ordered) {
+            if (passed.length + rest.length >= want) break;
+            if (await findDuplicate(j.company, j.role, j.url)) continue;
+            rest.push({ scout_job_id: j.id, tier: j.tier, company: j.company, role: j.role, url: j.apply_url, ats: j.ats });
+          }
+        }
         return ok({ fallback: passed.map((p: any) => ({ ...p, scout_job_id: p.job_id ? Number(p.job_id) : null, passed_down: true })),
-          tier2: tier2.map((j) => ({ scout_job_id: j.id, company: j.company, role: j.role, url: j.apply_url, ats: j.ats })), mass_apps: await massToday() });
+          tier2: rest.filter((j) => j.tier === 2), queue: rest, runner_offline: !runnerAlive, mass_apps: await massToday() });
       }
       const jobs = (await q(`SELECT id, company, role, url, fit_score, fit_reason, status, resume, source, extracted FROM jobs
         WHERE status IN ('shortlisted','handed_off') OR (source = 'linkedin_saved' AND status = 'saved') LIMIT 400`)) as any[];

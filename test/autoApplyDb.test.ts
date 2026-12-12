@@ -88,7 +88,12 @@ test("queue: tier first, then saved picks, then fit; claude gets tier 2 and pass
   assert.deepEqual(r.queue.map((j: any) => [j.company, j.tier]), [["Leverco", 1], ["Greenco", 1], ["Dayco", 2], ["LinkedCo", 3]]);
   const runner = await tool("jamie_admin_queue", { for: "runner", max_tier: 1 });
   assert.deepEqual(runner.queue.map((j: any) => j.company), ["Leverco", "Greenco"]);
-  const claude = await tool("jamie_admin_queue", { for: "claude" });
+  let claude = await tool("jamie_admin_queue", { for: "claude" });
+  assert.equal(claude.runner_offline, true);
+  assert.deepEqual(claude.queue.map((j: any) => j.company), ["Leverco", "Greenco", "Dayco", "LinkedCo"], "runner not installed yet: Claude keeps everything");
+  await q("INSERT INTO admin_runs (cap, worker_platform) VALUES (15, 'runner')");
+  claude = await tool("jamie_admin_queue", { for: "claude" });
+  assert.deepEqual(claude.queue.map((j: any) => j.company), ["Dayco", "LinkedCo"], "runner alive: tier 2 and 3 only");
   assert.deepEqual(claude.tier2.map((j: any) => j.company), ["Dayco"]);
 });
 
