@@ -16,6 +16,9 @@ export const SETTING_DEFAULTS = {
   postman_cron_defer_flag_ticks: 6,
   postman_small_company_employees: 200,
   postman_small_company_people: 10,
+  // Haiku screens Apollo's free search results before any credit is spent (needs ANTHROPIC_API_KEY).
+  postman_relevance_screen: true,
+  postman_relevance_min_score: 60,
   // Existing settings the cron reads (defaults as seeded in schema.ts).
   daily_send_limit: 250,
   postman_gmail_daily_ceiling: 450,

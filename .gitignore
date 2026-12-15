@@ -7,3 +7,10 @@ node_modules/
 .DS_Store
 # Keep a private knowledge base here if you work locally; it is never committed
 src/seedData.private.ts
+.vercel
+.env*
+
+# LinkedIn saved-jobs scraper: browser profile holds the LinkedIn session cookie; never commit
+.chrome-linkedin-profile/
+logs/
+.venv/

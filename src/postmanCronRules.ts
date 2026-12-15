@@ -301,6 +301,45 @@ export function rankCandidates(people: { id: string; title: string; location: st
   return out.sort((a, b) => b.score - a.score);
 }
 
+// ---------- Relevance screen (Haiku, before any Apollo credit) ----------
+
+export type ScreenVerdict = { score: number; why: string };
+
+/** Parse the model's {"r":[[index, score, "reason"], ...]} answer. Refuses answers that skip too many candidates. */
+export function parseScreen(text: string, count: number, minCoverage = 0.9): Map<number, ScreenVerdict> | { error: string } {
+  const m = String(text ?? "").match(/\{[\s\S]*\}/);
+  if (!m) return { error: "no JSON object in answer" };
+  let j: any;
+  try { j = JSON.parse(m[0]); } catch { return { error: "answer is not valid JSON" }; }
+  if (!Array.isArray(j?.r)) return { error: "answer has no r array" };
+  const out = new Map<number, ScreenVerdict>();
+  for (const row of j.r) {
+    if (!Array.isArray(row)) continue;
+    const [i, score, why] = row;
+    if (!Number.isInteger(i) || i < 0 || i >= count || out.has(i)) continue;
+    const n = Number(score);
+    if (!Number.isFinite(n)) continue;
+    out.set(i, { score: Math.max(0, Math.min(100, Math.round(n))), why: String(why ?? "").replace(/\s+/g, " ").trim().slice(0, 120) });
+  }
+  if (count > 0 && out.size < Math.ceil(count * minCoverage)) return { error: `answer scored ${out.size} of ${count} candidates` };
+  return out;
+}
+
+/** Split ranked candidates by the screen: kept ones re-ordered by model score (rule score breaks ties), the rest dropped.
+ *  A candidate the model did not score is dropped too, so no credit is spent on it. */
+export function applyScreen(ranked: Candidate[], verdicts: Map<number, ScreenVerdict>, minScore: number) {
+  const kept: Candidate[] = [];
+  const dropped: (Candidate & { screen_why: string })[] = [];
+  ranked.forEach((c, i) => {
+    const v = verdicts.get(i);
+    if (v && v.score >= minScore) kept.push({ ...c, score: v.score, why: `${c.why}; Haiku ${v.score}: ${v.why}` });
+    else dropped.push({ ...c, screen_why: v ? `Haiku ${v.score}: ${v.why}` : "Haiku did not score this person" });
+  });
+  const rule = new Map(ranked.map((c) => [c.apollo_person_id, c.score]));
+  kept.sort((a, b) => b.score - a.score || (rule.get(b.apollo_person_id) ?? 0) - (rule.get(a.apollo_person_id) ?? 0));
+  return { kept, dropped };
+}
+
 /** Titles common at startups that a role-specific list misses. */
 export const STARTUP_TITLES = ["Software Engineer", "Machine Learning Engineer", "AI Engineer", "Member of Technical Staff", "Founding Engineer", "Head of Talent", "People Operations"];
 

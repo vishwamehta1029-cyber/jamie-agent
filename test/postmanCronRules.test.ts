@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import {
   pacificParts, sendWindow, computeHeadroom, cronMode, cronConfig, spacingMs, grantProblem, campaignGrantProblem, allowedSource,
   checkPersonalPhrase, deterministicPhrase, personalSentence, appliedClaimProblem, parseIntake, linkedinJobId, pickOrg,
-  rankCandidates, apolloPersonShape, MAX_SEND_MS, MAX_DURATION_S, LEASE_TTL_S, MAX_GRANT_DAYS, type Grant,
+  rankCandidates, apolloPersonShape, parseScreen, applyScreen, MAX_SEND_MS, MAX_DURATION_S, LEASE_TTL_S, MAX_GRANT_DAYS, type Grant,
 } from "../src/postmanCronRules.ts";
 import { renderEmail, templateHash } from "../src/postman.ts";
 
@@ -238,6 +238,29 @@ test("ranking: recruiters and the role's team first, 'other' and non-US dropped"
   assert.deepEqual(r.map((c) => c.apollo_person_id).sort(), ["1", "2", "5"]);
   assert.equal(r[0].apollo_person_id, "2");
   assert.equal(r.find((c) => c.apollo_person_id === "1")!.cta, "chat");
+});
+
+test("relevance screen: parse, keep above the bar, drop the rest and the unscored", () => {
+  const ranked = [
+    { apollo_person_id: "a", title: "Technical Recruiter", location: "", bucket: "recruiter", score: 78, cta: "chat" as const, why: "recruiter" },
+    { apollo_person_id: "b", title: "Data Analyst, Payments", location: "", bucket: "team", score: 62, cta: "refer" as const, why: "same function" },
+    { apollo_person_id: "c", title: "Head of Data", location: "", bucket: "team", score: 82, cta: "refer" as const, why: "leads this function" },
+  ];
+  const text = 'Sure:\n```json\n{"r":[[0,85,"recruits analytics roles"],[1,30,"payments, not growth"],[2,95,"likely hiring manager"],[9,99,"bad index"]]}\n```';
+  const v = parseScreen(text, 3);
+  assert.ok(!("error" in v));
+  const { kept, dropped } = applyScreen(ranked, v as any, 60);
+  assert.deepEqual(kept.map((c) => c.apollo_person_id), ["c", "a"]);
+  assert.equal(kept[0].score, 95);
+  assert.match(kept[0].why, /Haiku 95: likely hiring manager/);
+  assert.deepEqual(dropped.map((c) => c.apollo_person_id), ["b"]);
+  assert.match(dropped[0].screen_why, /Haiku 30/);
+  // Too few scored: refuse, so the caller falls back instead of dropping everyone.
+  assert.ok("error" in parseScreen('{"r":[[0,90,"x"]]}', 3));
+  assert.ok("error" in parseScreen("no json here", 3));
+  // An unscored person is dropped, not enriched.
+  const partial = parseScreen('{"r":[[0,90,"x"],[2,90,"y"]]}', 3, 0.5);
+  assert.deepEqual(applyScreen(ranked, partial as any, 60).dropped.map((c) => c.screen_why), ["Haiku did not score this person"]);
 });
 
 test("Apollo person shape tolerates search and match responses", () => {
