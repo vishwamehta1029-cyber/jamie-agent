@@ -120,16 +120,37 @@ export function valuesFor(scan, filled) {
 async function ensureKit(page, kit) { await page.evaluate(kit); }
 async function kitJson(page, expr) { return JSON.parse(await page.evaluate(expr)); }
 
+const norm = (s) => String(s ?? "").toLowerCase().replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
+
+/** Best option text for a wanted value: exact, then starts with, then contains (either way). Null if none. */
+export function bestOption(options, value) {
+  const want = norm(value);
+  const first = norm(String(value).split(",")[0]);
+  const list = options.map((o) => ({ o, n: norm(o) })).filter((x) => x.n);
+  return (list.find((x) => x.n === want) ?? list.find((x) => x.n.startsWith(want)) ?? list.find((x) => want.length > 3 && x.n.includes(want))
+    ?? list.find((x) => first.length > 3 && (x.n === first || x.n.startsWith(first + " "))) ?? list.find((x) => first.length > 3 && x.n.includes(first)))?.o ?? null;
+}
+
+// Comboboxes show options that rarely match our value exactly ("United States +1", "Seattle, Washington, United States").
+// Type the value (then just its first part, "Seattle"), read the options shown, pick the closest.
 async function pickCombobox(page, i, value) {
   const h = await page.evaluateHandle((k) => window.__jamie.f[k][0], i);
   const el = h.asElement();
   if (!el) return false;
-  await el.click();
-  await el.fill(value);
-  const opt = page.getByRole("option", { name: value, exact: true }).first();
-  try { await opt.waitFor({ state: "visible", timeout: 4000 }); } catch { await el.fill(""); return false; }
-  await opt.click();
-  return true;
+  for (const typed of [...new Set([value, String(value).split(",")[0].trim()])]) {
+    await el.click();
+    await el.fill("");
+    await el.pressSequentially(typed, { delay: 30 });
+    const opts = page.getByRole("option");
+    try { await opts.first().waitFor({ state: "visible", timeout: 4000 }); } catch { continue; }
+    const texts = (await opts.allInnerTexts()).map((t) => t.trim());
+    const pick = bestOption(texts, value);
+    if (!pick) continue;
+    await opts.nth(texts.indexOf(pick)).click();
+    return true;
+  }
+  await el.fill("");
+  return false;
 }
 
 async function downloadResume(resume) {

@@ -245,3 +245,24 @@ test("apply links: the real Apply URL picks the board; embedded Greenhouse maps 
   assert.equal(boardFromApplyUrl("http://insecure.example/x"), null);
   assert.equal(cleanApplyUrl("https://x.com/a?utm_source=l&gclid=1&id=7"), "https://x.com/a?id=7");
 });
+
+test("runner: comboboxes pick the closest option, not only an exact one", async () => {
+  const { bestOption } = await import("../runner/jamie-runner.mjs");
+  assert.equal(bestOption(["Canada +1", "United States +1", "United Kingdom +44"], "United States"), "United States +1");
+  assert.equal(bestOption(["Seattle, Washington, United States", "Seattle Heights, WA"], "Seattle, WA"), "Seattle, Washington, United States");
+  assert.equal(bestOption(["Yes", "No"], "Yes"), "Yes");
+  assert.equal(bestOption(["Portland, OR"], "Seattle, WA"), null);
+});
+
+test("standard answers: country/location rules no longer swallow authorization, relocation or distance questions", async () => {
+  const { resolveStandard, STANDARD } = await import("../src/adminRules.ts");
+  const all = new Set(STANDARD.flatMap((s: any) => s.facts));
+  const ans = (label: string, options?: string[]) => resolveStandard({ label, options }, {} as any, all) as any;
+  assert.equal(ans("Are you authorized to work in the country for which you applied?", ["Yes", "No"]).source, "standard:authorized");
+  assert.equal(ans("Are you authorized to work in the country for which you applied?", ["Yes", "No"]).value, "Yes");
+  assert.equal(ans("Country", ["Canada", "United States"]).value, "United States");
+  assert.notEqual(ans("Are you willing to relocate to one of these locations?", ["Yes", "No"])?.source, "standard:location");
+  assert.notEqual(ans("Do you live within 120 miles of one of our office locations?", ["Yes", "No"])?.source, "standard:location");
+  assert.equal(ans("Current location").value, "Seattle, WA");
+  assert.equal(ans("Are you legally authorized to work in Mexico?", ["Yes", "No"]), null);
+});

@@ -437,9 +437,12 @@ APPLY_BUTTON_JS = r"""
     return /no longer accepting applications/i.test(t) ? 'closed' : 'none';
   }
   if (/easy apply/i.test(label(b))) return 'easy_apply';
-  b.removeAttribute('target');
-  b.setAttribute('data-jamie-apply', '1');
-  return 'external';
+  // Never click: clicking "Apply on company website" makes LinkedIn move the job from Saved to In Progress.
+  // The link carries its destination: https://www.linkedin.com/safety/go/?url=<destination>
+  const href = b.href || '';
+  let dest = '';
+  try { const u = new URL(href); dest = u.searchParams.get('url') || (u.hostname.endsWith('linkedin.com') ? '' : href); } catch (e) {}
+  return 'external ' + dest;
 }
 """
 
@@ -452,8 +455,9 @@ def load_links(path: Path = LINKS_FILE) -> dict:
 
 
 def resolve_apply_links(profile: Path, headless: bool, channel: str, ids: list[str]) -> dict[str, dict]:
-    """Open each job and read where its Apply button goes: Easy Apply, or the employer's own page
-    (follow "Apply on company website" to its final URL). Nothing is filled or submitted."""
+    """Open each job and read where its Apply button goes: Easy Apply, or the employer's own page.
+    The button is never clicked (LinkedIn would move the job to In Progress): its link's destination is opened
+    directly in a separate tab to follow redirects (ad trackers, careers pages). Nothing is filled or submitted."""
     found: dict[str, dict] = {}
     if not ids:
         return found
@@ -469,23 +473,24 @@ def resolve_apply_links(profile: Path, headless: bool, channel: str, ids: list[s
                     if is_logged_out(page):
                         raise SessionExpired(page.url)
                     kind = page.evaluate(APPLY_BUTTON_JS)
-                    if kind == "external":
-                        before = len(ctx.pages)
-                        page.click('[data-jamie-apply="1"]')
-                        try:
-                            page.wait_for_url(lambda u: "linkedin.com" not in u, timeout=15_000)
-                            url = page.url
-                        except PlaywrightTimeout:
-                            url = ""
-                            if len(ctx.pages) > before:  # opened in a new tab after all
-                                extra = ctx.pages[-1]
+                    if kind.startswith("external"):
+                        dest = kind[len("external"):].strip()
+                        url = ""
+                        if dest.startswith("http"):
+                            probe = ctx.new_page()
+                            try:
+                                probe.goto(dest, wait_until="domcontentloaded", timeout=20_000)
                                 try:
-                                    extra.wait_for_load_state("domcontentloaded", timeout=15_000)
+                                    probe.wait_for_load_state("networkidle", timeout=6_000)
                                 except PlaywrightTimeout:
                                     pass
-                                url = extra.url
-                                extra.close()
-                        found[jid] = {"type": "external" if url.startswith("https://") else "unknown", "url": url if url.startswith("https://") else None}
+                                url = probe.url
+                            except (PlaywrightError, PlaywrightTimeout):
+                                url = dest
+                            finally:
+                                probe.close()
+                        ok = url.startswith("https://") and "linkedin.com" not in url
+                        found[jid] = {"type": "external" if ok else "unknown", "url": url if ok else None}
                     else:
                         found[jid] = {"type": kind if kind in ("easy_apply", "closed") else "unknown", "url": None}
                     log.info("  apply link %s: %s %s", jid, found[jid]["type"], (found[jid]["url"] or "")[:90])
