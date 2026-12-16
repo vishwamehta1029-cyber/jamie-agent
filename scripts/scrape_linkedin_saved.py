@@ -169,9 +169,15 @@ def matches_keyword(card: dict, keyword: str) -> bool:
     return bool(pat.search(card.get("note", "")) or pat.search(card.get("card_text", "")))
 
 
-def to_intake_job(card: dict, postman: bool = True) -> dict:
+def to_intake_job(card: dict, postman: bool = True, link: dict | None = None) -> dict:
     jid = card["job_id"]
+    extra = {}
+    if link:
+        extra["apply_type"] = link.get("type")
+        if link.get("url"):
+            extra["apply_url"] = link["url"]
     return {
+        **extra,
         "job_id": jid,
         "url": f"https://www.linkedin.com/jobs/view/{jid}/",
         "title": card["title"],
@@ -183,8 +189,9 @@ def to_intake_job(card: dict, postman: bool = True) -> dict:
     }
 
 
-def build_payloads(cards: list[dict], tagged_ids: set | None = None) -> list[dict]:
-    jobs = [to_intake_job(c, tagged_ids is None or c["job_id"] in tagged_ids) for c in cards]
+def build_payloads(cards: list[dict], tagged_ids: set | None = None, links: dict | None = None) -> list[dict]:
+    links = links or {}
+    jobs = [to_intake_job(c, tagged_ids is None or c["job_id"] in tagged_ids, links.get(c["job_id"])) for c in cards]
     return [
         {"source": "linkedin_saved", "jobs": jobs[i : i + MAX_JOBS_PER_POST]}
         for i in range(0, len(jobs), MAX_JOBS_PER_POST)
@@ -412,6 +419,86 @@ def setup_logging(log_file: Path, verbose: bool) -> None:
     log.addHandler(fh)
 
 
+# ---------------------------------------------------------------- real apply links (Dec 2026)
+
+LINKS_FILE = REPO_ROOT / "logs" / "linkedin_apply_links.json"
+MAX_RESOLVE_PER_RUN = 40
+
+APPLY_BUTTON_JS = r"""
+() => {
+  const els = [...document.querySelectorAll('button, a')];
+  const label = (e) => (e.getAttribute('aria-label') || e.innerText || '').trim();
+  const main = document.querySelector('.jobs-apply-button--top-card, .jobs-s-apply, .job-details-jobs-unified-top-card__container--two-pane') || document;
+  const inMain = [...main.querySelectorAll('button, a')];
+  const pick = (list) => list.find((e) => /^(easy apply|apply on company website|apply)\b/i.test(label(e)));
+  const b = pick(inMain) || pick(els);
+  if (!b) {
+    const t = document.body.innerText || '';
+    return /no longer accepting applications/i.test(t) ? 'closed' : 'none';
+  }
+  if (/easy apply/i.test(label(b))) return 'easy_apply';
+  b.removeAttribute('target');
+  b.setAttribute('data-jamie-apply', '1');
+  return 'external';
+}
+"""
+
+
+def load_links(path: Path = LINKS_FILE) -> dict:
+    try:
+        return json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def resolve_apply_links(profile: Path, headless: bool, channel: str, ids: list[str]) -> dict[str, dict]:
+    """Open each job and read where its Apply button goes: Easy Apply, or the employer's own page
+    (follow "Apply on company website" to its final URL). Nothing is filled or submitted."""
+    found: dict[str, dict] = {}
+    if not ids:
+        return found
+    with sync_playwright() as pw:
+        ctx = launch(pw, profile, headless=headless, channel=channel)
+        try:
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            page.set_default_timeout(20_000)
+            for jid in ids[:MAX_RESOLVE_PER_RUN]:
+                try:
+                    page.goto(f"https://www.linkedin.com/jobs/view/{jid}/", wait_until="domcontentloaded")
+                    human_pause(2.0, 3.5)
+                    if is_logged_out(page):
+                        raise SessionExpired(page.url)
+                    kind = page.evaluate(APPLY_BUTTON_JS)
+                    if kind == "external":
+                        before = len(ctx.pages)
+                        page.click('[data-jamie-apply="1"]')
+                        try:
+                            page.wait_for_url(lambda u: "linkedin.com" not in u, timeout=15_000)
+                            url = page.url
+                        except PlaywrightTimeout:
+                            url = ""
+                            if len(ctx.pages) > before:  # opened in a new tab after all
+                                extra = ctx.pages[-1]
+                                try:
+                                    extra.wait_for_load_state("domcontentloaded", timeout=15_000)
+                                except PlaywrightTimeout:
+                                    pass
+                                url = extra.url
+                                extra.close()
+                        found[jid] = {"type": "external" if url.startswith("https://") else "unknown", "url": url if url.startswith("https://") else None}
+                    else:
+                        found[jid] = {"type": kind if kind in ("easy_apply", "closed") else "unknown", "url": None}
+                    log.info("  apply link %s: %s %s", jid, found[jid]["type"], (found[jid]["url"] or "")[:90])
+                except SessionExpired:
+                    raise
+                except (PlaywrightError, PlaywrightTimeout) as e:
+                    log.warning("  apply link %s: failed (%s)", jid, str(e).splitlines()[0][:120])
+                human_pause(1.5, 3.0)
+        finally:
+            ctx.close()
+    return found
+
+
 BACKLOG_FILE = REPO_ROOT / "logs" / "linkedin_backlog_ids.json"
 BASELINE_FILE = REPO_ROOT / "logs" / "linkedin_baseline_today"
 
@@ -505,8 +592,21 @@ def main(argv: list[str] | None = None) -> int:
             log.info("Nothing to send (the endpoint requires at least 1 job).")
             return EXIT_OK
 
+        # Where each job's Apply button really goes. Cached by job id, so each job is opened once, ever.
+        links = load_links()
+        todo = [c["job_id"] for c in cards if c["job_id"] not in links or links[c["job_id"]].get("type") == "unknown"]
+        if todo:
+            log.info("Reading the Apply button on %d job(s)", min(len(todo), MAX_RESOLVE_PER_RUN))
+            try:
+                links.update(resolve_apply_links(args.profile, args.headless, args.channel, todo))
+            except SessionExpired as e:
+                log.error("LinkedIn signed out while reading Apply buttons (%s); sending without them.", e)
+            if not args.dry_run:
+                LINKS_FILE.parent.mkdir(parents=True, exist_ok=True)
+                LINKS_FILE.write_text(json.dumps(links, indent=1))
+
         # All saved jobs feed auto-apply; the keyword match only decides Postman outreach.
-        payloads = build_payloads(cards, {c["job_id"] for c in matched})
+        payloads = build_payloads(cards, {c["job_id"] for c in matched}, links)
         log.info("Sending %d saved jobs (%d tagged %r for Postman)", len(cards), len(matched), args.keyword)
         if args.dry_run:
             print(json.dumps(payloads, indent=2))

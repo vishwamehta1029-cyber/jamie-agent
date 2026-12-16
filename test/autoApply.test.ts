@@ -228,3 +228,20 @@ test("runner: the real Resume field wins over Ashby's Autofill from resume input
   const r = valuesFor(scan, [{ label: "Name", value: "Vishwa Mehta", source: "standard" }]);
   assert.deepEqual(r.files, [2, 0]);
 });
+
+test("apply links: the real Apply URL picks the board; embedded Greenhouse maps to its own form", async () => {
+  const { boardFromApplyUrl, cleanApplyUrl } = await import("../src/autoApply.ts");
+  assert.deepEqual(boardFromApplyUrl("https://www.digitalocean.com/careers/position/apply?gh_jid=8351045&gh_src=312a"),
+    { ats: "greenhouse", url: "https://boards.greenhouse.io/embed/job_app?token=8351045" });
+  assert.deepEqual(boardFromApplyUrl("https://jobs.ashbyhq.com/novita-ai/5f6a/application?utm_source=g0ZV"),
+    { ats: "ashby", url: "https://jobs.ashbyhq.com/novita-ai/5f6a/application" });
+  assert.equal(boardFromApplyUrl("https://job-boards.greenhouse.io/spacex/jobs/8946160002?gh_jid=8946160002&gh_src=3c08")?.url,
+    "https://job-boards.greenhouse.io/spacex/jobs/8946160002?gh_jid=8946160002");
+  assert.equal(boardFromApplyUrl("https://pwc.wd3.myworkdayjobs.com/en-US/Global_Experienced_Careers/job/X")?.ats, "workday");
+  assert.equal(boardFromApplyUrl("https://jobs.gusto.com/postings/trutec-gtm/applicants/new?utm_source=linkedin")?.ats, "gusto");
+  assert.equal(tierFor("gusto"), 1);
+  assert.equal(boardFromApplyUrl("https://hdjs.fa.us6.oraclecloud.com/hcmUI/CandidateExperience/en/sites/Careers/job/1057"), null);
+  assert.equal(boardFromApplyUrl("https://www.google.com/about/careers/applications/jobs/results/1"), null);
+  assert.equal(boardFromApplyUrl("http://insecure.example/x"), null);
+  assert.equal(cleanApplyUrl("https://x.com/a?utm_source=l&gclid=1&id=7"), "https://x.com/a?id=7");
+});

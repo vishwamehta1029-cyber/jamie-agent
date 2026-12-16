@@ -190,6 +190,8 @@ export function detectAts(url = ""): string {
   if (/myworkdayjobs|workday/.test(u)) return "workday";
   if (/icims\.com/.test(u)) return "icims";
   if (/taleo\.net/.test(u)) return "taleo";
+  if (/jobs\.gusto\.com/.test(u)) return "gusto";
+  if (/oraclecloud\.com\/hcmui/.test(u)) return "oracle";
   if (/linkedin\.com/.test(u)) return "linkedin";
   return "other";
 }

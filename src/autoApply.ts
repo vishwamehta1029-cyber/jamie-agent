@@ -4,7 +4,7 @@
 //   5 Claude in Chrome for that one job, 6 park it for Vishwa.
 // Each application records which option finished it and, when it fell lower, a reason code.
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
-import { normRole } from "./adminRules.js";
+import { normRole, detectAts } from "./adminRules.js";
 
 // ---------- Options and reasons ----------
 
@@ -48,13 +48,43 @@ export function reasonCode(text: string | null | undefined): Reason | null {
 // ---------- Tiers and queue ----------
 
 export type Tier = 1 | 2 | 3;
-const TIER: Record<string, Tier> = { greenhouse: 1, lever: 1, ashby: 1, workday: 2, icims: 2, taleo: 2 };
+// gusto: jobs.gusto.com postings are a single no-account form (Dec 2026).
+const TIER: Record<string, Tier> = { greenhouse: 1, lever: 1, ashby: 1, gusto: 1, workday: 2, icims: 2, taleo: 2 };
 export const tierFor = (ats: string | null | undefined): Tier => TIER[String(ats ?? "")] ?? 3;
 
 export type QueueItem = { id: number; tier: Tier; saved: boolean; fit: number | null };
 /** Tier first (no-account boards first), then Vishwa's saved picks, then fit score, then oldest id. */
 export function queueOrder<T extends QueueItem>(items: T[]): T[] {
   return [...items].sort((a, b) => a.tier - b.tier || Number(b.saved) - Number(a.saved) || (b.fit ?? -1) - (a.fit ?? -1) || a.id - b.id);
+}
+
+// ---------- The real apply link (Dec 2026) ----------
+
+const TRACKING = /^(utm_[a-z_]+|gclid|dclid|fbclid|gad_source|gh_src|ss|src|source|trk|refid|trackingid)$/i;
+
+/** Strip tracking parameters; https only. */
+export function cleanApplyUrl(raw: string | null | undefined): string | null {
+  try {
+    const u = new URL(String(raw ?? ""));
+    if (u.protocol !== "https:") return null;
+    for (const k of [...u.searchParams.keys()]) if (TRACKING.test(k)) u.searchParams.delete(k);
+    return u.toString();
+  } catch { return null; }
+}
+
+/**
+ * The employer's board from the URL LinkedIn's "Apply on company website" button leads to (the LinkedIn scraper
+ * follows it). A careers page that embeds Greenhouse (…?gh_jid=123) maps to Greenhouse's own embed form.
+ * Returns null for boards the runner can't do (custom careers sites, Oracle, Google), so the name probe still runs.
+ */
+export function boardFromApplyUrl(raw: string | null | undefined): { ats: string; url: string } | null {
+  const url = cleanApplyUrl(raw);
+  if (!url) return null;
+  const u = new URL(url);
+  const gh = u.searchParams.get("gh_jid");
+  if (gh && /^\d+$/.test(gh) && !/greenhouse\.io$/.test(u.hostname)) return { ats: "greenhouse", url: `https://boards.greenhouse.io/embed/job_app?token=${gh}` };
+  const ats = detectAts(url);
+  return tierFor(ats) < 3 ? { ats, url } : null;
 }
 
 // ---------- Matching a LinkedIn job to the employer's own posting ----------
