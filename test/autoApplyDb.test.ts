@@ -331,6 +331,26 @@ test("saved since: only saves synced at or after the cutoff are queued (today on
   assert.equal(all.queue.length, 3);
 });
 
+test("intake: the real apply link routes the job; Easy Apply is labeled; the queue uses it", opts, async () => {
+  const { ingestSavedJobs } = await import("../src/intake.ts");
+  await setSetting("admin_saved_since", null);
+  const r = await ingestSavedJobs({ jobs: [
+    { job_id: "4501540918", title: "Associate Cloud Support Engineer", company: "Digital Ocean", apply_type: "external", apply_url: "https://www.digitalocean.com/careers/position/apply?gh_jid=8351045&gh_src=x" },
+    { job_id: "4502747115", title: "AI Engineer", company: "Uneek Global", apply_type: "easy_apply" },
+    { job_id: "4500127580", title: "Solutions Engineer", company: "Google", apply_type: "external", apply_url: "https://www.google.com/about/careers/applications/jobs/results/1" },
+  ] });
+  assert.equal((r as any).inserted, 3);
+  const q1 = await tool("jamie_admin_queue", { limit: 10 });
+  const by = Object.fromEntries(q1.queue.map((j: any) => [j.company, [j.tier, j.ats, j.url]]));
+  assert.deepEqual(by["Digital Ocean"], [1, "greenhouse", "https://boards.greenhouse.io/embed/job_app?token=8351045"]);
+  assert.deepEqual(by["Uneek Global"].slice(0, 2), [3, "linkedin_easy_apply"]);
+  assert.deepEqual(by["Google"].slice(0, 2), [3, "linkedin"]);
+  // a later sync that resolves the link updates a job already known
+  await ingestSavedJobs({ jobs: [{ job_id: "4500127580", title: "Solutions Engineer", company: "Google", apply_type: "external", apply_url: "https://jobs.lever.co/google/abc" }] });
+  const q2 = await tool("jamie_admin_queue", { limit: 10 });
+  assert.equal(q2.queue.find((j: any) => j.company === "Google").ats, "lever");
+});
+
 // ---------- end to end: the runner on a local Greenhouse-style form ----------
 
 const FORM = `<!doctype html><html><body><h1>Forward Deployed Engineer at Acme</h1>

@@ -75,6 +75,7 @@ export async function routeJob(job: { id: number; company: string; role: string;
 export function jobTier(j: { url: string; extracted?: any }): { ats: string; tier: Tier; apply_url: string } {
   const b = j.extracted?.board;
   if (b && !b.none && b.ats && b.url) return { ats: b.ats, tier: tierFor(b.ats), apply_url: b.url };
+  if (j.extracted?.apply_type === "easy_apply") return { ats: "linkedin_easy_apply", tier: 3, apply_url: j.url };
   const ats = detectAts(j.url);
   return { ats, tier: tierFor(ats), apply_url: j.url };
 }
