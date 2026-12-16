@@ -109,6 +109,11 @@ export function valuesFor(scan, filled) {
     if (f.type === "checkbox" && !f.options) { vals[f.i] = /^(yes|true|i agree|agree|i acknowledge|acknowledge|accept)/i.test(hit.value); continue; }
     vals[f.i] = hit.value;
   }
+  // Ashby (and Dayforce) put an "Autofill from resume" / "Import resume" input before the real Resume field.
+  // Attach to the real one: inputs whose label says autofill, import or parse go last.
+  const lab = new Map(scan.map((f) => [f.i, f.label ?? ""]));
+  const autofill = (i) => /autofill|auto-fill|import|parse/i.test(lab.get(i));
+  files.sort((a, b) => Number(autofill(a)) - Number(autofill(b)));
   return { vals, combos, files, unmatched };
 }
 

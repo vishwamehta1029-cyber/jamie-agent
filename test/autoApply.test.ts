@@ -218,3 +218,13 @@ test("application mailboxes: application inbox first, then the sending inbox, no
   assert.deepEqual(applyMailboxes({ GMAIL_REFRESH_TOKEN: "send", GMAIL_SENDER: "a@x" } as any).map((m) => m.refresh), ["send"]);
   assert.deepEqual(applyMailboxes({} as any), []);
 });
+
+test("runner: the real Resume field wins over Ashby's Autofill from resume input", () => {
+  const scan = [
+    { i: 0, label: "Autofill from resume", type: "file", required: false },
+    { i: 1, label: "Name", type: "text", required: true },
+    { i: 2, label: "Resume", type: "file", required: true },
+  ];
+  const r = valuesFor(scan, [{ label: "Name", value: "Vishwa Mehta", source: "standard" }]);
+  assert.deepEqual(r.files, [2, 0]);
+});
