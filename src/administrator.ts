@@ -20,6 +20,19 @@ import { tierFor, queueOrder, reasonCode, confirmationQuery, FINISH_OPTIONS, REA
 import { postmanMailbox } from "./postman.js";
 import { notifyOwner } from "./postmanCron.js";
 
+// Scope and mode (Dec 15 2026, Vishwa): apply ONLY to jobs she saved on LinkedIn, and only in code (the local runner).
+//   admin_saved_only (default true): the queue holds LinkedIn saved jobs only; Scout and other sources never enter it.
+//   admin_code_only  (default true): nothing is passed down to Claude; what the runner can't finish is parked for her.
+//   admin_saved_since (ISO time, Dec 15 2026): only saves the LinkedIn sync sent at or after this time. The sync stops
+//   sending saves from before today (scripts/scrape_linkedin_saved.py backlog), so older rows age out of the queue.
+export async function queueWhere(): Promise<string> {
+  if ((await getSetting("admin_saved_only")) === false) return "(status IN ('shortlisted','handed_off') OR (source = 'linkedin_saved' AND status = 'saved'))";
+  const since = await getSetting<string | null>("admin_saved_since");
+  const t = since && !Number.isNaN(Date.parse(since)) ? new Date(since).toISOString() : null;
+  return `(source = 'linkedin_saved' AND status IN ('saved','shortlisted','handed_off')${t ? ` AND saved_seen_at >= '${t}'::timestamptz` : ""})`;
+}
+export const codeOnly = async () => (await getSetting("admin_code_only")) !== false;
+
 const ok = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data) }] });
 
 export async function findDuplicate(company: string, role: string, url?: string | null, query = q) {
@@ -254,6 +267,8 @@ export function registerAdministratorTools(server: McpServer) {
     async ({ limit, for: who, max_tier }) => {
       const want = limit ?? 10;
       if (who === "claude") {
+        if (await codeOnly()) return ok({ fallback: [], tier2: [], queue: [], code_only: true, mass_apps: await massToday(),
+          next: "Code-only mode: the local runner applies; Claude applies to nothing. Jobs it can't finish are parked for Vishwa (jamie_admin_report)." });
         // Claude's fallback list: jobs the runner passed down, then tier 2 and 3 (the runner can't do them).
         // If the runner has not run in 24 hours (not installed, Mac off), tier 1 comes back to Claude too.
         const passed = await q(`SELECT a.id application_id, a.company, a.role, coalesce(a.apply_url, a.url) url, a.ats, a.ats_tier tier, a.reason_code, a.job_id
@@ -261,7 +276,7 @@ export function registerAdministratorTools(server: McpServer) {
         const runnerAlive = !!(await one("SELECT 1 FROM admin_runs WHERE worker_platform = 'runner' AND NOT dry_run AND started_at > now() - interval '24 hours' LIMIT 1"));
         const rest: any[] = [];
         if (passed.length < want) {
-          const all = (await q(`SELECT id, company, role, url, extracted, fit_score, source, resume FROM jobs WHERE status IN ('shortlisted','handed_off') OR (source = 'linkedin_saved' AND status = 'saved') LIMIT 400`)) as any[];
+          const all = (await q(`SELECT id, company, role, url, extracted, fit_score, source, resume FROM jobs WHERE ${await queueWhere()} LIMIT 400`)) as any[];
           const ordered = queueOrder(all.map((j) => ({ ...j, ...jobTier(j), saved: j.source === "linkedin_saved", fit: j.fit_score == null ? null : Number(j.fit_score) })))
             .filter((j) => j.tier >= 2 || !runnerAlive);
           for (const j of ordered) {
@@ -274,7 +289,7 @@ export function registerAdministratorTools(server: McpServer) {
           tier2: rest.filter((j) => j.tier === 2), queue: rest, runner_offline: !runnerAlive, mass_apps: await massToday() });
       }
       const jobs = (await q(`SELECT id, company, role, url, fit_score, fit_reason, status, resume, source, extracted FROM jobs
-        WHERE status IN ('shortlisted','handed_off') OR (source = 'linkedin_saved' AND status = 'saved') LIMIT 400`)) as any[];
+        WHERE ${await queueWhere()} LIMIT 400`)) as any[];
       const ordered = queueOrder(jobs.map((j) => ({ ...j, ...jobTier(j), saved: j.source === "linkedin_saved", fit: j.fit_score == null ? null : Number(j.fit_score) })));
       const out: any[] = [];
       for (const j of ordered) {
@@ -498,8 +513,9 @@ export function registerAdministratorTools(server: McpServer) {
       }
       const code = outcome === "submitted" ? null : reason_code ?? reasonCode(reason) ?? (outcome === "handoff" ? "other" : null);
       if (outcome !== "submitted") {
-        const status = outcome === "handoff" && pass_to_claude ? "claude_queue" : outcome;
-        const option = finish_option ?? (outcome === "handoff" && !pass_to_claude ? "parked" : null);
+        const toClaude = !!pass_to_claude && !(await codeOnly());
+        const status = outcome === "handoff" && toClaude ? "claude_queue" : outcome;
+        const option = outcome === "handoff" && !toClaude ? (finish_option && finish_option !== "claude" ? finish_option : "parked") : (finish_option ?? null);
         await q(`UPDATE applications SET status = $2, notes = concat_ws(E'\\n', notes, $3::text), handoff_reason = $4, reason_code = $5,
             finish_option = coalesce($6, finish_option), park_url = coalesce($7, park_url), updated_at = now() WHERE id = $1`,
           [application_id, status, reason ?? null, outcome === "handoff" ? reason ?? code ?? "needs Vishwa" : null, code, option, park_url ?? null]);

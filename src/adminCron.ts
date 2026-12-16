@@ -10,6 +10,7 @@ import { postmanMailbox } from "./postman.js";
 import { notifyOwner } from "./postmanCron.js";
 import { pacificParts } from "./postmanCronRules.js";
 import { gmailIO } from "./runnerApi.js";
+import { queueWhere } from "./administrator.js";
 
 export async function runAdminCron(opts: { now?: Date; budgetMs?: number; io?: typeof gmailIO } = {}) {
   const now = opts.now ?? new Date();
@@ -23,7 +24,7 @@ export async function runAdminCron(opts: { now?: Date; budgetMs?: number; io?: t
 
   await step("route", async () => {
     const jobs = (await q(`SELECT id, company, role, url, location, extracted FROM jobs
-      WHERE (status IN ('shortlisted','handed_off') OR (source = 'linkedin_saved' AND status = 'saved'))
+      WHERE ${await queueWhere()}
         AND url ~* 'linkedin\\.com' AND (extracted->'board' IS NULL OR (extracted->'board'->>'routed_at')::timestamptz < now() - interval '7 days')
       ORDER BY (source = 'linkedin_saved') DESC, id DESC LIMIT 40`)) as any[];
     const out = { tried: 0, board: 0, none: 0 };

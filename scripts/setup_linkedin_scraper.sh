@@ -4,8 +4,9 @@
 # 1. Creates .venv and installs Playwright + Chromium.
 # 2. Adds INTAKE_URL / INTAKE_SECRET to .env (the secret is typed by you, hidden, never printed).
 # 3. Opens a browser so you can sign in to LinkedIn once.
-# 4. Runs a dry run (scrapes, sends nothing) so you can check what it finds.
-# 5. Adds a crontab entry that runs every 2 hours.
+# 4. Runs once for real, so your 'jamie' saved jobs reach Jamie right away.
+# 5. Schedules it every 2 hours: a launchd agent on macOS (it can open the browser window; cron cannot),
+#    crontab on Linux. Re-running replaces the old schedule.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -46,17 +47,47 @@ chmod 600 "$ENV_FILE"
 step "3/5 LinkedIn sign-in (a browser window opens; it closes by itself once you're in)"
 "$PY" scripts/scrape_linkedin_saved.py --login
 
-step "4/5 Dry run (nothing is sent)"
-"$PY" scripts/scrape_linkedin_saved.py --dry-run --dump logs/cards.json || true
-echo "If it scanned 0 cards, LinkedIn may be blocking headless mode: tell Claude, and it will switch you to --headed."
+step "4/5 First real run: sending your 'jamie' saved jobs to Jamie now"
+echo "A browser window opens while it runs: LinkedIn signs out hidden (headless) browsers."
+"$PY" scripts/scrape_linkedin_saved.py || echo "First run failed; see logs/scrape_linkedin_saved.log (the schedule below is still set up)."
 
-step "5/5 Schedule every 2 hours (crontab)"
+step "5/5 Schedule every 2 hours"
+# Drop any older crontab entry for this script (macOS cron cannot open the browser window).
 if crontab -l 2>/dev/null | grep -Fq "scripts/scrape_linkedin_saved.py"; then
-  echo "Already scheduled:"; crontab -l | grep -F "scripts/scrape_linkedin_saved.py"
+  ( crontab -l 2>/dev/null | grep -vF "scripts/scrape_linkedin_saved.py" || true ) | crontab -
+  echo "Removed the old crontab entry."
+fi
+if [ "$(uname)" = "Darwin" ]; then
+  LABEL="com.jamie.linkedin-saved"
+  PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+  mkdir -p "$HOME/Library/LaunchAgents"
+  cat > "$PLIST" <<PLISTEOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$PY</string>
+    <string>$REPO/scripts/scrape_linkedin_saved.py</string>
+  </array>
+  <key>WorkingDirectory</key><string>$REPO</string>
+  <key>StartInterval</key><integer>7200</integer>
+  <key>RunAtLoad</key><false/>
+  <key>StandardOutPath</key><string>$REPO/logs/launchd.out</string>
+  <key>StandardErrorPath</key><string>$REPO/logs/launchd.out</string>
+</dict>
+</plist>
+PLISTEOF
+  launchctl bootout "gui/$(id -u)" "$PLIST" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$PLIST"
+  echo "Scheduled with launchd ($PLIST): every 2 hours while you're logged in; a run missed during sleep happens on wake."
+  echo "Remove later with: launchctl bootout gui/\$(id -u) $PLIST && rm $PLIST"
 else
   ( crontab -l 2>/dev/null || true; echo "$CRON_LINE" ) | crontab -
   echo "Added: $CRON_LINE"
+  echo "Remove later with: crontab -l | grep -v scrape_linkedin_saved | crontab -"
 fi
 
 printf '\nDone. Logs: %s/logs/scrape_linkedin_saved.log\n' "$REPO"
-printf 'Remove the schedule later with: crontab -l | grep -v scrape_linkedin_saved | crontab -\n'

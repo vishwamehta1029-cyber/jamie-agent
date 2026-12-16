@@ -77,8 +77,14 @@ export async function botCheck(page) {
   const frames = page.locator('iframe[src*="recaptcha/api2/bframe"], iframe[src*="recaptcha/enterprise/bframe"], iframe[src*="hcaptcha.com"], iframe[src*="challenges.cloudflare.com"]');
   const n = await frames.count();
   for (let i = 0; i < n; i++) {
-    const box = await frames.nth(i).boundingBox().catch(() => null);
-    if (box && box.width > 60 && box.height > 60) return true;
+    // Many forms (every Ashby page) preload reCAPTCHA's challenge frame with visibility:hidden. Only a challenge
+    // that is actually shown, on screen, counts; a size check alone parked every Ashby job as "captcha".
+    const f = frames.nth(i);
+    if (!(await f.isVisible().catch(() => false))) continue;
+    const box = await f.boundingBox().catch(() => null);
+    if (!box || box.width <= 60 || box.height <= 60 || box.x + box.width <= 0 || box.y + box.height <= 0) continue;
+    const shown = await f.evaluate((el) => { for (let p = el; p; p = p.parentElement) { const cs = getComputedStyle(p); if (cs.visibility === "hidden" || cs.display === "none" || Number(cs.opacity) === 0) return false; } return true; }).catch(() => false);
+    if (shown) return true;
   }
   const text = (await page.locator("body").innerText().catch(() => "")).slice(0, 5000);
   return /verify (that )?you are (a )?human|are you a robot|press and hold|unusual traffic/i.test(text);
@@ -276,11 +282,23 @@ const rank = { code: 1, api: 2, cache: 3, model: 4, claude: 5, parked: 6 };
 export async function main(cfg = CFG, deps = {}) {
   if (!cfg.secret || cfg.secret.length < 32) throw new Error("RUNNER_SECRET missing in runner/.env");
   const api = deps.api ?? makeApi(cfg);
+  // launchd can fire the moment the Mac wakes, before Wi-Fi is back ("fetch failed"). Wait up to ~3 minutes for the server.
+  if (!deps.api) {
+    for (let t = 0; ; t++) {
+      try { await api.api({ op: "whoami" }); break; }
+      catch (e) { if (e.fatal || t >= 11) throw e; log("server not reachable yet, retrying in 15s"); await sleep(15000); }
+    }
+  }
   const start = await api.tool("jamie_admin_start_run", { platform: "runner", trigger: cfg.dry ? "runner dry-run" : "runner launchd", dry_run: cfg.dry });
   if (start.stop) { log("stop:", start.reason); return { stopped: start.reason }; }
   const s = { api, cfg, run_id: start.run_id, token: start.worker_token, parked: [], download: deps.download };
   const queue = await api.tool("jamie_admin_queue", { limit: Math.max(cfg.maxJobs * 2, 10), for: "runner", max_tier: cfg.tier2 ? 2 : 1 });
-  const jobs = (queue.queue ?? []).filter((j) => j.tier === 1 || (cfg.tier2 && j.tier === 2));
+  // One try per company + role per run (duplicate job rows made the runner open the same Brex posting three times).
+  const seen = new Set();
+  const jobs = (queue.queue ?? []).filter((j) => j.tier === 1 || (cfg.tier2 && j.tier === 2)).filter((j) => {
+    const k = `${String(j.company).toLowerCase().trim()}|${String(j.role).toLowerCase().replace(/\s+/g, " ").trim()}`;
+    if (seen.has(k)) return false; seen.add(k); return true;
+  });
   log(`run ${s.run_id}: ${jobs.length} tier ${cfg.tier2 ? "1-2" : "1"} jobs queued${cfg.dry ? " (dry run)" : ""}`);
   const chromium = deps.chromium ?? (await import("playwright")).chromium;
   const ctx = deps.context ?? await chromium.launchPersistentContext(cfg.profile, { channel: cfg.channel || undefined, headless: cfg.headless, viewport: { width: 1280, height: 900 }, acceptDownloads: false });
