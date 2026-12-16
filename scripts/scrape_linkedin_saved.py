@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Sync LinkedIn Saved Jobs tagged "jamie" to Jamie's /api/intake. No LLM at runtime.
+Sync ALL LinkedIn Saved Jobs to Jamie's /api/intake (auto-apply); jobs tagged "jamie" also go to Postman outreach. No LLM at runtime.
 
 Replaces the Claude-in-Chrome scheduled task and the manual DevTools snippet
 (docs/linkedin-saved-sync.js). It sends the same payload that snippet sends, which is
@@ -31,17 +31,17 @@ SETUP (run from the repo root)
     #   INTAKE_SECRET=<same value as INTAKE_SECRET in Vercel>
     .venv/bin/python scripts/scrape_linkedin_saved.py --login  # headed; sign in once, it closes itself
     .venv/bin/python scripts/scrape_linkedin_saved.py --dry-run  # scrape + print payload, no POST
-    .venv/bin/python scripts/scrape_linkedin_saved.py          # real run (headless)
+    .venv/bin/python scripts/scrape_linkedin_saved.py          # real run (visible window; LinkedIn signs out headless browsers)
 
 SCHEDULE EVERY 2 HOURS
-  macOS / Linux (crontab -e), one line; use absolute paths, cron has no PATH or venv:
-    17 */2 * * * cd /Users/vishwamehta/jamie-agent && .venv/bin/python scripts/scrape_linkedin_saved.py >> logs/cron.out 2>&1
-  macOS: cron needs Full Disk Access only if the repo is under Desktop/Documents/Downloads
-  (System Settings > Privacy & Security > Full Disk Access > add /usr/sbin/cron). A sleeping Mac skips runs.
-
-  Windows (Command Prompt, one line):
-    schtasks /Create /TN "Jamie LinkedIn Saved Sync" /SC HOURLY /MO 2 /TR "\\"C:\\path\\to\\jamie-agent\\.venv\\Scripts\\python.exe\\" \\"C:\\path\\to\\jamie-agent\\scripts\\scrape_linkedin_saved.py\\""
-  Runs only while you're logged in (needed: the browser profile lives in your user account).
+  Easiest: bash scripts/setup_linkedin_scraper.sh (does setup, sign-in and scheduling).
+  macOS: a launchd agent (~/Library/LaunchAgents/com.jamie.linkedin-saved.plist, StartInterval 7200).
+  Not cron: the scraper opens a visible browser window, because LinkedIn signs out headless browsers,
+  and macOS cron jobs cannot open windows. A run missed while the Mac sleeps happens on wake.
+  Linux (crontab -e):
+    17 */2 * * * cd /path/to/jamie-agent && .venv/bin/python scripts/scrape_linkedin_saved.py >> logs/cron.out 2>&1
+  Windows (Command Prompt, one line; runs only while you're logged in, which a visible window needs anyway):
+    schtasks /Create /TN "Jamie LinkedIn Saved Sync" /SC HOURLY /MO 2 /IT /TR "\\"C:\\path\\to\\jamie-agent\\.venv\\Scripts\\python.exe\\" \\"C:\\path\\to\\jamie-agent\\scripts\\scrape_linkedin_saved.py\\""
 
 EXIT CODES
     0 ok (including "nothing matched")   1 config error   2 LinkedIn session expired (run --login)
@@ -68,7 +68,8 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeout
 from playwright.sync_api import sync_playwright
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SAVED_URL = "https://www.linkedin.com/my-items/saved-jobs/"
+# LinkedIn moved Saved Jobs to the Job tracker in Dec 2026; the old /my-items/saved-jobs/ address redirects here.
+SAVED_URL = "https://www.linkedin.com/jobs-tracker/?stage=saved"
 LOGIN_URL = "https://www.linkedin.com/login"
 DEFAULT_PROFILE = REPO_ROOT / ".chrome-linkedin-profile"
 DEFAULT_LOG = REPO_ROOT / "logs" / "scrape_linkedin_saved.log"
@@ -102,8 +103,37 @@ def clean(s: str) -> str:
     return re.sub(r"\s+", " ", s or "").strip()
 
 
+def parse_tracker_card(job_id: str, leaves: list[str]) -> dict | None:
+    """Job tracker card (Dec 2026). Leaf texts in order:
+    title, "Company · Location", "Posted 3h ago", "Connections", "Notes", <note text or "Add note">, "Apply"."""
+    leaves = [clean(x) for x in leaves if clean(x)]
+    if not leaves:
+        return None
+    title = re.sub(r"\s*\((?:Verified job|with verification)\)\s*$", "", leaves[0], flags=re.I).strip()
+    company = location = None
+    for x in leaves[1:]:
+        if " · " in x:
+            company, _, location = x.partition(" · ")
+            break
+    if not title or not company:
+        return None
+    note = ""
+    if "Notes" in leaves:
+        after = leaves[leaves.index("Notes") + 1 :]
+        stop = next((i for i, x in enumerate(after) if re.fullmatch(r"(?:Easy )?Apply|Applied.*", x, re.I)), len(after))
+        note = " | ".join(x for x in after[:stop] if x.lower() != "add note")
+    return {
+        "job_id": job_id,
+        "title": title[:300],
+        "company": company.strip()[:300],
+        "location": (location or "").strip()[:300] or None,
+        "note": note,
+        "card_text": " | ".join(leaves),
+    }
+
+
 def parse_card(job_id: str, anchor_text: str, card_text: str) -> dict | None:
-    """Turn one card's raw text into {job_id,title,company,location,note,card_text}. None if unusable."""
+    """Old Saved-jobs layout (one line per field). Kept as a fallback in case LinkedIn serves it."""
     title = clean((anchor_text or "").split("\n")[0])
     title = re.sub(r",?\s*(Verified|with verification)$", "", title, flags=re.I).strip()
     lines = [clean(l) for l in (card_text or "").split("\n")]
@@ -123,13 +153,23 @@ def parse_card(job_id: str, anchor_text: str, card_text: str) -> dict | None:
     }
 
 
+def parse_raw(raw: dict) -> dict | None:
+    if raw.get("leaves"):
+        c = parse_tracker_card(raw["id"], raw["leaves"])
+        if c:
+            return c
+    return parse_card(raw["id"], raw.get("anchorText", ""), raw.get("cardText", ""))
+
+
 def matches_keyword(card: dict, keyword: str) -> bool:
     """Whole-word, case-insensitive match against everything on the card (note/tag text included)."""
     pat = re.compile(rf"\b{re.escape(keyword)}\b", re.I)
+    if "| Notes |" in f"| {card.get('card_text', '')} |":  # Job tracker layout: the note is its own field
+        return bool(pat.search(card.get("note", "")))
     return bool(pat.search(card.get("note", "")) or pat.search(card.get("card_text", "")))
 
 
-def to_intake_job(card: dict) -> dict:
+def to_intake_job(card: dict, postman: bool = True) -> dict:
     jid = card["job_id"]
     return {
         "job_id": jid,
@@ -138,11 +178,13 @@ def to_intake_job(card: dict) -> dict:
         "company": card["company"],
         "location": card["location"],
         "tab": "Saved",
+        # Every saved job goes to auto-apply. Only "jamie"-tagged ones (quality applications) also go to Postman outreach.
+        "postman": postman,
     }
 
 
-def build_payloads(cards: list[dict]) -> list[dict]:
-    jobs = [to_intake_job(c) for c in cards]
+def build_payloads(cards: list[dict], tagged_ids: set | None = None) -> list[dict]:
+    jobs = [to_intake_job(c, tagged_ids is None or c["job_id"] in tagged_ids) for c in cards]
     return [
         {"source": "linkedin_saved", "jobs": jobs[i : i + MAX_JOBS_PER_POST]}
         for i in range(0, len(jobs), MAX_JOBS_PER_POST)
@@ -154,14 +196,28 @@ def build_payloads(cards: list[dict]) -> list[dict]:
 # Runs in the page: raw text per job card. Parsing happens in Python (parse_card).
 READ_CARDS_JS = r"""
 () => {
+  const idOf = (h) => (h.match(/\/jobs\/view\/(?:[^/?#]*-)?(\d{6,})/) || [])[1];
+  // The card is the largest ancestor of the job link that still contains only this one job.
+  const cardOf = (a) => {
+    let c = a;
+    while (c.parentElement && c.parentElement !== document.body) {
+      const ids = new Set([...c.parentElement.querySelectorAll('a[href*="/jobs/view/"]')].map((x) => idOf(x.href)));
+      if (ids.size > 1) break;
+      c = c.parentElement;
+    }
+    return c;
+  };
   const out = [];
   const seen = new Set();
   for (const a of document.querySelectorAll('a[href*="/jobs/view/"]')) {
-    const m = a.href.match(/\/jobs\/view\/(?:[^/?#]*-)?(\d{6,})/);
-    if (!m || seen.has(m[1])) continue;
-    seen.add(m[1]);
-    const card = a.closest("li") || a.closest("[data-chameleon-result-urn]") || a.parentElement;
-    out.push({ id: m[1], anchorText: a.innerText || "", cardText: (card && card.innerText) || a.innerText || "" });
+    const id = idOf(a.href);
+    if (!id || seen.has(id) || !(a.innerText || "").trim()) continue;
+    seen.add(id);
+    const card = cardOf(a);
+    const leaves = [...card.querySelectorAll("*")]
+      .filter((e) => e.children.length === 0 && (e.textContent || "").trim())
+      .map((e) => e.textContent.trim());
+    out.push({ id, anchorText: a.innerText || "", cardText: card.innerText || "", leaves });
   }
   return out;
 }
@@ -235,7 +291,7 @@ def do_login(profile: Path, channel: str, timeout_min: int) -> int:
         ok = not is_logged_out(page)
         ctx.close()
     if ok:
-        log.info("Signed in. Session saved to %s. Normal runs will now work headless.", profile)
+        log.info("Signed in. Session saved to %s.", profile)
         return EXIT_OK
     log.error("Sign-in did not stick (LinkedIn sent the saved-jobs page back to login).")
     return EXIT_SESSION
@@ -276,11 +332,11 @@ def scrape(profile: Path, headless: bool, channel: str, max_pages: int, dump: Pa
             human_pause(2.5, 4.5)
             if is_logged_out(page):
                 raise SessionExpired(page.url)
-            if not re.search(r"/my-items/saved-jobs", page.url):
+            if not re.search(r"/(jobs-tracker|my-items/saved-jobs)", page.url):
                 raise RuntimeError(f"Unexpected page after navigation: {page.url}")
-            tab = re.search(r"[?&]cardType=([A-Z_]+)", page.url)
+            tab = re.search(r"[?&](?:stage|cardType)=([A-Za-z_]+)", page.url)
             if tab and tab.group(1).upper() != "SAVED":
-                raise RuntimeError(f"Landed on the {tab.group(1)} tab, not Saved.")
+                raise RuntimeError(f"Landed on the {tab.group(1)} list, not Saved.")
             try:
                 page.wait_for_selector('a[href*="/jobs/view/"]', timeout=20_000)
             except PlaywrightTimeout:
@@ -356,10 +412,38 @@ def setup_logging(log_file: Path, verbose: bool) -> None:
     log.addHandler(fh)
 
 
+BACKLOG_FILE = REPO_ROOT / "logs" / "linkedin_backlog_ids.json"
+BASELINE_FILE = REPO_ROOT / "logs" / "linkedin_baseline_today"
+
+
+def apply_backlog(cards: list[dict], backlog_file: Path = BACKLOG_FILE, baseline_file: Path = BASELINE_FILE) -> list[dict]:
+    """Vishwa (Dec 15 2026): apply only to jobs saved from today onward. Jobs saved before then are a backlog that
+    is never sent. One-time baseline: baseline_file holds N, the number of jobs she saved today; the Saved list is
+    newest-saved first, so every card after the first N is backlog. The ids are kept in backlog_file and the
+    baseline file is removed. Without either file nothing is filtered."""
+    backlog: set[str] = set()
+    if backlog_file.exists():
+        backlog = set(json.loads(backlog_file.read_text()))
+    elif baseline_file.exists():
+        n = int(baseline_file.read_text().strip())
+        today, older = cards[:n], cards[n:]
+        backlog = {c["job_id"] for c in older}
+        backlog_file.write_text(json.dumps(sorted(backlog)))
+        baseline_file.unlink()
+        log.info("Baseline: %d saved today, %d older saves marked backlog (never applied).", len(today), len(backlog))
+        if today:
+            log.info("  last of today: %s | %s @ %s", today[-1]["job_id"], today[-1]["title"], today[-1]["company"])
+        if older:
+            log.info("  first backlog: %s | %s @ %s", older[0]["job_id"], older[0]["title"], older[0]["company"])
+    return [c for c in cards if c["job_id"] not in backlog]
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Sync 'jamie'-tagged LinkedIn Saved Jobs to /api/intake.")
     ap.add_argument("--login", action="store_true", help="open a headed browser and wait for you to sign in")
-    ap.add_argument("--headed", action="store_true", help="run the scrape with a visible window (debugging)")
+    ap.add_argument("--headless", action="store_true",
+                    help="hide the browser window (LinkedIn signs headless browsers out, so the default is a visible window)")
+    ap.add_argument("--headed", action="store_true", help=argparse.SUPPRESS)  # old flag; visible is now the default
     ap.add_argument("--dry-run", action="store_true", help="scrape and print the payload; do not POST")
     ap.add_argument("--keyword", default="jamie", help='filter word (default "jamie")')
     ap.add_argument("--profile", type=Path, default=DEFAULT_PROFILE, help="persistent browser profile dir")
@@ -391,7 +475,7 @@ def main(argv: list[str] | None = None) -> int:
 
         started = time.time()
         try:
-            raw_cards = scrape(args.profile, not args.headed, args.channel, args.max_pages, args.dump)
+            raw_cards = scrape(args.profile, args.headless, args.channel, args.max_pages, args.dump)
         except SessionExpired as e:
             log.error("LinkedIn session expired or signed out (landed on %s). Run: scripts/scrape_linkedin_saved.py --login", e)
             return EXIT_SESSION
@@ -401,12 +485,13 @@ def main(argv: list[str] | None = None) -> int:
 
         cards, unparsed = [], 0
         for raw in raw_cards:
-            c = parse_card(raw["id"], raw.get("anchorText", ""), raw.get("cardText", ""))
+            c = parse_raw(raw)
             if c:
                 cards.append(c)
             else:
                 unparsed += 1
                 log.debug("Could not parse card %s: %r", raw["id"], raw.get("cardText", "")[:200])
+        cards = apply_backlog(cards)
         matched = [c for c in cards if matches_keyword(c, args.keyword)]
 
         log.info(
@@ -416,11 +501,13 @@ def main(argv: list[str] | None = None) -> int:
         for c in matched:
             log.info("  match %s | %s @ %s | note: %s", c["job_id"], c["title"], c["company"], c["note"] or "-")
 
-        if not matched:
+        if not cards:
             log.info("Nothing to send (the endpoint requires at least 1 job).")
             return EXIT_OK
 
-        payloads = build_payloads(matched)
+        # All saved jobs feed auto-apply; the keyword match only decides Postman outreach.
+        payloads = build_payloads(cards, {c["job_id"] for c in matched})
+        log.info("Sending %d saved jobs (%d tagged %r for Postman)", len(cards), len(matched), args.keyword)
         if args.dry_run:
             print(json.dumps(payloads, indent=2))
             return EXIT_OK

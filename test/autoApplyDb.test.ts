@@ -64,6 +64,7 @@ async function reset() {
   const tables = (await q("SELECT tablename FROM pg_tables WHERE schemaname = current_schema()")) as any[];
   if (tables.length) await q(`TRUNCATE ${tables.map((t) => `"${t.tablename}"`).join(", ")} RESTART IDENTITY CASCADE`);
   await q(SCHEMA);
+  await setSetting("admin_saved_since", null); // the saves cutoff has its own test
   await q("INSERT INTO facts (id, category, fact, source) SELECT g, 'test', 'fact number ' || g, 'test' FROM generate_series(1, 170) g ON CONFLICT DO NOTHING");
   await q("SELECT setval('facts_id_seq', 200)");
   auto.routeIO.probe = async () => null;
@@ -80,6 +81,7 @@ async function job(o: { company: string; role?: string; url: string; source?: st
 async function startRun(dry = false) { return tool("jamie_admin_start_run", { platform: "runner", dry_run: dry }); }
 
 test("queue: tier first, then saved picks, then fit; claude gets tier 2 and passed-down jobs", opts, async () => {
+  await setSetting("admin_saved_only", false); await setSetting("admin_code_only", false);
   await job({ company: "LinkedCo", url: "https://www.linkedin.com/jobs/view/123456/", fit: 99 });
   await job({ company: "Greenco", url: "https://job-boards.greenhouse.io/greenco/jobs/1", source: "linkedin_search", status: "shortlisted", fit: 50 });
   await job({ company: "Leverco", url: "https://jobs.lever.co/leverco/abc", fit: 10 });
@@ -172,6 +174,7 @@ test("model option: one validated call, saved to the bank, so the next match is 
 });
 
 test("done: reason codes, options, Claude's fallback list, dry run never counts", opts, async () => {
+  await setSetting("admin_code_only", false);
   const run = await startRun();
   const mk = async (company: string) => (await tool("jamie_admin_prepare", { company, role: "FDE", url: `https://job-boards.greenhouse.io/${company.toLowerCase()}/jobs/1`, run_id: run.run_id, worker_token: run.worker_token, job_description: JD })).application_id;
   let id = await mk("A1");
@@ -290,6 +293,44 @@ test("saved-count check skips an unchanged tracker scan; admin cron routes witho
   assert.equal(r.confirmations, undefined, "no Gmail, no Gmail steps");
 });
 
+test("saved-only (default): the queue holds only LinkedIn saved jobs; Scout finds never enter it", opts, async () => {
+  await job({ company: "SavedCo", url: "https://jobs.lever.co/savedco/abc" });
+  await job({ company: "SavedShort", url: "https://job-boards.greenhouse.io/savedshort/jobs/2", status: "shortlisted" });
+  await job({ company: "ScoutCo", url: "https://job-boards.greenhouse.io/scoutco/jobs/1", source: "linkedin_search", status: "shortlisted", fit: 99 });
+  await job({ company: "BoardCo", url: "https://jobs.ashbyhq.com/boardco/1", source: "career_page", status: "shortlisted", fit: 99 });
+  const r = await tool("jamie_admin_queue", { limit: 10 });
+  assert.deepEqual(r.queue.map((j: any) => j.company).sort(), ["SavedCo", "SavedShort"]);
+  const runner = await tool("jamie_admin_queue", { for: "runner", max_tier: 1 });
+  assert.deepEqual(runner.queue.map((j: any) => j.company).sort(), ["SavedCo", "SavedShort"]);
+});
+
+test("code-only (default): Claude's list is empty and pass_to_claude parks the job for Vishwa", opts, async () => {
+  await job({ company: "Dayco", url: "https://dayco.wd5.myworkdayjobs.com/x/job/1" });
+  await q("INSERT INTO admin_runs (cap, worker_platform) VALUES (15, 'runner')");
+  const cq = await tool("jamie_admin_queue", { for: "claude" });
+  assert.equal(cq.code_only, true);
+  assert.deepEqual([cq.fallback, cq.queue], [[], []]);
+  const run = await startRun();
+  const id = (await tool("jamie_admin_prepare", { company: "Z9", role: "FDE", url: "https://job-boards.greenhouse.io/z9/jobs/1", run_id: run.run_id, worker_token: run.worker_token, job_description: JD })).application_id;
+  await tool("jamie_admin_done", { application_id: id, worker_token: run.worker_token, outcome: "handoff", reason_code: "unknown_form", pass_to_claude: true, park_url: "https://x" });
+  const row = await one("SELECT status, finish_option FROM applications WHERE id = $1", [id]);
+  assert.deepEqual(row, { status: "handoff", finish_option: "parked" });
+});
+
+test("saved since: only saves synced at or after the cutoff are queued (today onward)", opts, async () => {
+  const old = await job({ company: "OldSave", url: "https://jobs.lever.co/oldsave/a" });
+  const today = await job({ company: "TodaySave", url: "https://jobs.lever.co/todaysave/b" });
+  await job({ company: "NeverSynced", url: "https://jobs.lever.co/neversynced/c" });
+  await q("UPDATE jobs SET saved_seen_at = '2026-12-15T23:38:00Z' WHERE id = $1", [old]);
+  await q("UPDATE jobs SET saved_seen_at = '2026-12-16T01:38:00Z' WHERE id = $1", [today]);
+  await setSetting("admin_saved_since", "2026-12-16T00:10:00Z");
+  const r = await tool("jamie_admin_queue", { for: "runner", max_tier: 1 });
+  assert.deepEqual(r.queue.map((j: any) => j.company), ["TodaySave"]);
+  await setSetting("admin_saved_since", null);
+  const all = await tool("jamie_admin_queue", { for: "runner", max_tier: 1 });
+  assert.equal(all.queue.length, 3);
+});
+
 // ---------- end to end: the runner on a local Greenhouse-style form ----------
 
 const FORM = `<!doctype html><html><body><h1>Forward Deployed Engineer at Acme</h1>
@@ -305,6 +346,7 @@ const FORM = `<!doctype html><html><body><h1>Forward Deployed Engineer at Acme</
 <label for="why">Why do you want to work at Acme? *</label><textarea id="why" required></textarea>
 <label for="hh">How did you hear about this job?</label><select id="hh"><option value="">Select...</option><option>LinkedIn</option><option>Other</option></select>
 <label><input type="checkbox" id="pp" required> I acknowledge the privacy policy</label>
+<div style="visibility:hidden;position:absolute;top:0;left:0"><iframe src="https://www.recaptcha.net/recaptcha/enterprise/bframe?hl=en" style="width:1000px;height:150px"></iframe></div>
 <button type="submit">Submit application</button>
 </form>
 <script>document.getElementById('f').addEventListener('submit',e=>{e.preventDefault();window.__sent={fn:fn.value,why:why.value,sp:sp.value,cv:cv.files.length,pp:pp.checked};
@@ -319,6 +361,7 @@ async function runRunner(dry: boolean) {
   const ctx = await chromium.launchPersistentContext(mkdtempSync(join(tmpdir(), "jr-")), { channel: "chrome", headless: true });
   const sent: any[] = [];
   await ctx.route("https://job-boards.greenhouse.io/**", (r: any) => r.fulfill({ status: 200, contentType: "text/html", body: FORM }));
+  await ctx.route("https://www.recaptcha.net/**", (r: any) => r.fulfill({ status: 200, contentType: "text/html", body: "<html></html>" }));
   await ctx.exposeBinding("__report", (_s: any, v: any) => sent.push(v));
   const pdf = join(mkdtempSync(join(tmpdir(), "jr-pdf-")), "Vishwa_Mehta_Resume_FDE.pdf");
   writeFileSync(pdf, "%PDF-1.4\n%%EOF\n");

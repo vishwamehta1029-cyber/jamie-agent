@@ -610,4 +610,7 @@ INSERT INTO settings (key, value) VALUES ('admin_reuse_unapproved_answers', 'tru
 INSERT INTO settings (key, value) VALUES ('admin_confirm_min_sample', '10') ON CONFLICT (key) DO NOTHING;
 INSERT INTO settings (key, value) VALUES ('admin_confirm_min_rate', '0.3') ON CONFLICT (key) DO NOTHING;
 INSERT INTO settings (key, value) VALUES ('linkedin_saved_count', 'null') ON CONFLICT (key) DO NOTHING;
+INSERT INTO settings (key, value) VALUES ('admin_saved_only', 'true') ON CONFLICT (key) DO NOTHING;
+INSERT INTO settings (key, value) VALUES ('admin_code_only', 'true') ON CONFLICT (key) DO NOTHING;
+INSERT INTO settings (key, value) VALUES ('admin_saved_since', '"2026-12-16T00:10:00Z"') ON CONFLICT (key) DO NOTHING;
 `;
