@@ -211,3 +211,20 @@ test("runner helpers: form URLs and label mapping", () => {
   assert.deepEqual(valuesFor(scan, filled), { vals: { 0: "Vishwa", 2: true }, combos: [{ i: 3, value: "Seattle, WA" }], files: [1], unmatched: ["Mystery"] });
   for (const ats of ["greenhouse", "lever", "ashby"]) assert.ok(ATS_PLAYBOOK[ats].submit, `${ats} submit selector`);
 });
+
+test("application mailboxes: application inbox first, then the sending inbox, no duplicates", async () => {
+  const { applyMailboxes } = await import("../src/entrepreneur.ts");
+  assert.deepEqual(applyMailboxes({ GMAIL_REFRESH_TOKEN: "send", GMAIL_SENDER: "a@x", GMAIL_APPLY_REFRESH_TOKEN: "apply", JAMIE_APPLY_EMAIL: "b@x" } as any).map((m) => m.name), ["b@x", "a@x"]);
+  assert.deepEqual(applyMailboxes({ GMAIL_REFRESH_TOKEN: "send", GMAIL_SENDER: "a@x" } as any).map((m) => m.refresh), ["send"]);
+  assert.deepEqual(applyMailboxes({} as any), []);
+});
+
+test("runner: the real Resume field wins over Ashby's Autofill from resume input", () => {
+  const scan = [
+    { i: 0, label: "Autofill from resume", type: "file", required: false },
+    { i: 1, label: "Name", type: "text", required: true },
+    { i: 2, label: "Resume", type: "file", required: true },
+  ];
+  const r = valuesFor(scan, [{ label: "Name", value: "Vishwa Mehta", source: "standard" }]);
+  assert.deepEqual(r.files, [2, 0]);
+});
