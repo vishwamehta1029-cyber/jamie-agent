@@ -270,7 +270,18 @@ export const companyKey = (s: string) => s.toLowerCase().replace(/[,.]/g, " ").r
 /** Best organization for a company name from Apollo organization search results: exact normalized name, else none. */
 export function pickOrg(orgs: any[], company: string): { id: string; name: string; domain: string | null; employees: number | null } | null {
   const want = companyKey(company);
-  const hit = (orgs ?? []).find((o) => o?.id && companyKey(String(o.name ?? "")) === want);
+  // Several Apollo orgs can share a name (Intelligems .io vs .eu, many "Handshake"s). Take the strongest exact match:
+  // one with a domain, then the most employees, then a non-country TLD, instead of whichever Apollo listed first.
+  const domainOf = (o: any) => String(o.primary_domain ?? o.website_url ?? "").toLowerCase().replace(/^https?:\/\//, "").replace(/^www\./, "").split("/")[0];
+  const rank = (o: any) => {
+    const d = domainOf(o);
+    const n = Number(o.estimated_num_employees);
+    return [d ? 1 : 0, Number.isFinite(n) && n > 0 ? n : 0, /\.(com|io|ai|co|org|net|us|dev|app|tech)$/.test(d) ? 1 : 0];
+  };
+  const exact = (orgs ?? []).filter((o) => o?.id && companyKey(String(o.name ?? "")) === want);
+  const hit = exact
+    .map((o, i) => ({ o, i, r: rank(o) }))
+    .sort((a, b) => b.r[0] - a.r[0] || b.r[1] - a.r[1] || b.r[2] - a.r[2] || a.i - b.i)[0]?.o;
   if (!hit) return null;
   const domain = String(hit.primary_domain ?? hit.website_url ?? "").toLowerCase().replace(/^https?:\/\//, "").replace(/^www\./, "").split("/")[0] || null;
   const n = Number(hit.estimated_num_employees);

@@ -268,3 +268,13 @@ test("Apollo person shape tolerates search and match responses", () => {
     { id: "p", name: "Ada Lo***e", title: "CTO", location: "Austin, Texas, United States" });
   assert.equal(apolloPersonShape(null), null);
 });
+
+test("organization pick prefers the strongest same-name org, not Apollo's first", () => {
+  const orgs = [
+    { id: "eu", name: "Intelligems", primary_domain: "intelligems.eu", estimated_num_employees: 3 },
+    { id: "io", name: "Intelligems", primary_domain: "intelligems.io", estimated_num_employees: 60 },
+  ];
+  assert.equal(pickOrg(orgs, "Intelligems")!.domain, "intelligems.io");
+  const hs = [{ id: "tiny", name: "Handshake" }, { id: "real", name: "Handshake", website_url: "https://www.joinhandshake.com", estimated_num_employees: 900 }];
+  assert.equal(pickOrg(hs, "Handshake")!.id, "real");
+});

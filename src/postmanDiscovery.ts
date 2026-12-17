@@ -265,7 +265,10 @@ async function enrich(c: any, settings: PostmanSettings, gate: CreditGate, budge
     const shape = apolloPersonShape(m.person);
     const n = shape ? splitName(shape.name) : null;
     let result: string;
+    const personOrg = m.person?.organization_id ? String(m.person.organization_id) : null;
     if (!m.email || !n) { result = m.found ? `email_status ${m.status ?? "none"}` : "no match"; rep.no_verified++; }
+    // Wrong company guard (Indigo, Dec 16: the campaign was indigo.ca, the email went to a getindigo.ai founder).
+    else if (personOrg && c.apollo_org_id && personOrg !== String(c.apollo_org_id)) { result = `works at another company (${m.email.split("@")[1]})`; }
     else if (shape!.location && !isUS(shape!.location)) { result = `not US (${shape!.location})`; }
     else {
       const dup = await one("SELECT 1 FROM postman_people WHERE campaign_id = $1 AND lower(name) = lower($2)", [c.id, n.clean]);
@@ -302,7 +305,13 @@ async function enrich(c: any, settings: PostmanSettings, gate: CreditGate, budge
 async function build(c: any, rep: DiscoveryReport) {
   const people = (await q("SELECT * FROM postman_people WHERE campaign_id = $1 AND status = 'candidate' ORDER BY score DESC, id", [c.id])) as any[];
   if (!people.length) {
-    await q("UPDATE postman_campaigns SET status = 'stopped', stop_reason = 'no verified US contacts found', updated_at = now() WHERE id = $1", [c.id]);
+    // Say which step came up empty, so a bad company match is not mistaken for a company with nobody to email.
+    const k = await one(`SELECT count(*)::int total, count(*) FILTER (WHERE enriched_at IS NOT NULL AND result NOT LIKE 'screened out%')::int looked_up
+      FROM postman_apollo_candidates WHERE campaign_id = $1`, [c.id]);
+    const why = !k?.total
+      ? `Apollo search found no US people at ${c.domain || "this company (no domain on the Apollo match: check the company match)"}`
+      : `no verified US contacts found (${k.looked_up} of ${k.total} candidates looked up)`;
+    await q("UPDATE postman_campaigns SET status = 'stopped', stop_reason = $2, updated_at = now() WHERE id = $1", [c.id, why.slice(0, 300)]);
     await q("UPDATE jobs SET postman_state = 'no_verified', updated_at = now() WHERE id = $1", [c.job_id]);
     return;
   }
