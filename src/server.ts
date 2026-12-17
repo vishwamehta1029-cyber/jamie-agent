@@ -855,9 +855,9 @@ export function buildServer(profile = "all") {
         entrepreneur_enabled: z.boolean().optional().describe("Entrepreneur kill switch. false (default) = the daily cron does nothing; true = it discovers, looks up and sends"),
         entrepreneur_dry_run: z.boolean().optional().describe("Entrepreneur builds everything but sends nothing and spends no Apollo credits"),
         postman_cron_enabled: z.boolean().optional().describe("Postman cron stop switch. false (default) = every scheduled tick does nothing. Sending also needs POSTMAN_CRON_MODE=send in Vercel"),
-        postman_apollo_daily_credits: z.number().int().min(0).max(2000).optional().describe("Apollo credits Postman may spend per Pacific day (about 1 per verified email plus 1 per new company). Discovery stops starting companies when it runs out"),
-        postman_cron_companies_per_day: z.number().int().min(0).max(100).optional().describe("New companies the Postman cron may start per Pacific day"),
-        postman_small_company_people: z.number().int().min(1).max(25).optional().describe("People per job at companies under postman_small_company_employees (default 10)"),
+        postman_apollo_daily_credits: z.coerce.number().int().min(0).max(2000).optional().describe("Apollo credits Postman may spend per Pacific day (about 1 per verified email plus 1 per new company). Discovery stops starting companies when it runs out"),
+        postman_cron_companies_per_day: z.coerce.number().int().min(0).max(100).optional().describe("New companies the Postman cron may start per Pacific day"),
+        postman_small_company_people: z.coerce.number().int().min(1).max(25).optional().describe("People per job at companies under postman_small_company_employees (default 10)"),
       },
     },
     async (s) => {
