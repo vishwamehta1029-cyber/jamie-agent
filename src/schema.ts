@@ -560,6 +560,27 @@ INSERT INTO settings (key, value) VALUES ('postman_small_company_employees', '20
 INSERT INTO settings (key, value) VALUES ('postman_small_company_people', '10') ON CONFLICT (key) DO NOTHING;
 INSERT INTO settings (key, value) VALUES ('postman_cron_lock', '{"until": "1970-01-01T00:00:00Z"}') ON CONFLICT (key) DO NOTHING;
 
+-- One time (Dec 17 2026): pickOrg used to take Apollo's first same-name org, so some campaigns (Handshake, Intelligems,
+-- SnapMagic and older ones) found nobody. Forget those cached org picks and queue the jobs again for the cron.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM settings WHERE key = 'migr_20261217_requeue_empty_orgs') THEN
+    DELETE FROM postman_orgs o USING postman_campaigns c
+      WHERE c.created_by = 'cron' AND c.status = 'stopped' AND c.stop_reason = 'no verified US contacts found'
+        AND NOT EXISTS (SELECT 1 FROM postman_people p WHERE p.campaign_id = c.id)
+        AND c.apollo_org_id IS NOT NULL AND o.apollo_org_id = c.apollo_org_id;
+    UPDATE jobs j SET postman_state = 'queued', postman_note = 'requeued Dec 17 2026 after the company-match fix', updated_at = now()
+      FROM postman_campaigns c
+      WHERE c.job_id = j.id AND c.created_by = 'cron' AND c.status = 'stopped' AND c.stop_reason = 'no verified US contacts found'
+        AND NOT EXISTS (SELECT 1 FROM postman_people p WHERE p.campaign_id = c.id)
+        AND j.postman_state IN ('no_verified', 'no_org');
+    UPDATE postman_campaigns c SET stop_reason = 'no verified US contacts found (requeued Dec 17 2026)'
+      WHERE c.created_by = 'cron' AND c.status = 'stopped' AND c.stop_reason = 'no verified US contacts found'
+        AND NOT EXISTS (SELECT 1 FROM postman_people p WHERE p.campaign_id = c.id);
+    INSERT INTO settings (key, value) VALUES ('migr_20261217_requeue_empty_orgs', 'true') ON CONFLICT (key) DO NOTHING;
+  END IF;
+END $$;
+
 -- Auto-apply, code first (Dec 2026): which option finished each application, reason codes, form plan cache,
 -- encrypted portal credentials, confirmation emails, model usage.
 ALTER TABLE applications ADD COLUMN IF NOT EXISTS ats_tier INT;
