@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import {
   pacificParts, sendWindow, computeHeadroom, cronMode, cronConfig, spacingMs, grantProblem, campaignGrantProblem, allowedSource,
   checkPersonalPhrase, deterministicPhrase, personalSentence, appliedClaimProblem, parseIntake, linkedinJobId, pickOrg,
-  rankCandidates, apolloPersonShape, parseScreen, applyScreen, MAX_SEND_MS, MAX_DURATION_S, LEASE_TTL_S, MAX_GRANT_DAYS, type Grant,
+  rankCandidates, apolloPersonShape, emailAtDomain, parseScreen, applyScreen, MAX_SEND_MS, MAX_DURATION_S, LEASE_TTL_S, MAX_GRANT_DAYS, type Grant,
 } from "../src/postmanCronRules.ts";
 import { renderEmail, templateHash } from "../src/postman.ts";
 
@@ -277,4 +277,26 @@ test("organization pick prefers the strongest same-name org, not Apollo's first"
   assert.equal(pickOrg(orgs, "Intelligems")!.domain, "intelligems.io");
   const hs = [{ id: "tiny", name: "Handshake" }, { id: "real", name: "Handshake", website_url: "https://www.joinhandshake.com", estimated_num_employees: 900 }];
   assert.equal(pickOrg(hs, "Handshake")!.id, "real");
+});
+
+test("organization pick uses organization_id for saved Apollo accounts, never the account id", () => {
+  const res = [
+    { id: "acct1", organization_id: "orgHex", name: "Hex", domain: "hex.tech", estimated_num_employees: 400 },
+    { id: "orgOther", name: "Hex", primary_domain: "hexagon.io", estimated_num_employees: 20 },
+  ];
+  assert.deepEqual(pickOrg(res, "Hex"), { id: "orgHex", name: "Hex", domain: "hex.tech", employees: 400 });
+  // An account row with no organization id is not usable.
+  assert.equal(pickOrg([{ id: "acct2", organization_id: null, name: "Hex", domain: "hex.tech" }], "Hex"), null);
+});
+
+test("saved contacts in people search use person_id", () => {
+  assert.equal(apolloPersonShape({ id: "contact1", person_id: "person1", name: "Joyce Tang", title: "Customer Engineer" })!.id, "person1");
+  assert.equal(apolloPersonShape({ id: "person2", first_name: "Ada", title: "CTO" })!.id, "person2");
+});
+
+test("email domain check", () => {
+  assert.ok(emailAtDomain("a@hex.tech", "hex.tech"));
+  assert.ok(emailAtDomain("a@mail.hex.tech", "hex.tech"));
+  assert.ok(!emailAtDomain("nkelley@arc-a.org", "arcaconsulting.co.uk"));
+  assert.ok(!emailAtDomain("a@hex.tech", null));
 });

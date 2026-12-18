@@ -11,7 +11,7 @@ import { pickVariant } from "./adminRules.js";
 import { renderEmail, searchTitles, splitName, isUS, templateDrift } from "./postman.js";
 import { postmanSettings, type PostmanSettings } from "./postmanLimits.js";
 import {
-  apolloPersonShape, apolloTitles, appliedClaimProblem, campaignGrantProblem, checkPersonalPhrase, companyKey,
+  apolloPersonShape, apolloTitles, appliedClaimProblem, emailAtDomain, campaignGrantProblem, checkPersonalPhrase, companyKey,
   deterministicPhrase, personalSentence, pickOrg, rankCandidates, companySearchPlan, parseScreen, applyScreen, type Grant, type Candidate,
 } from "./postmanCronRules.js";
 
@@ -218,11 +218,16 @@ async function startCampaign(job: any, settings: PostmanSettings, gate: CreditGa
   // People API Search: 0 credits and no emails, per Apollo's docs.
   rep.apollo_calls++;
   // Small companies: no title filter, ranking decides. Larger ones: role, recruiter, leader and startup titles.
-  const s = await apolloPost("mixed_people/api_search", {
-    organization_ids: [org.id],
+  const filters = {
     ...(plan.filterTitles ? { person_titles: apolloTitles(searchTitles(job.role)), include_similar_titles: true } : {}),
     person_locations: ["United States"], page: 1, per_page: 100,
-  });
+  };
+  let s = await apolloPost("mixed_people/api_search", { organization_ids: [org.id], ...filters });
+  // Apollo can hold the same company under several org records; people may sit under another one. Fall back to the domain.
+  if (!(s.people ?? []).length && org.domain) {
+    rep.apollo_calls++;
+    s = await apolloPost("mixed_people/api_search", { q_organization_domains_list: [org.domain], ...filters });
+  }
   const people = ((s.people ?? []) as any[]).flatMap((raw) => {
     const p = apolloPersonShape(raw);
     return p ? [{ id: p.id, title: p.title, location: p.location, hasCountry: !!raw.country }] : [];
@@ -265,10 +270,15 @@ async function enrich(c: any, settings: PostmanSettings, gate: CreditGate, budge
     const shape = apolloPersonShape(m.person);
     const n = shape ? splitName(shape.name) : null;
     let result: string;
-    const personOrg = m.person?.organization_id ? String(m.person.organization_id) : null;
+    const personOrgRaw = m.person?.organization_id ?? m.person?.organization?.id;
+    const personOrg = personOrgRaw ? String(personOrgRaw) : null;
     if (!m.email || !n) { result = m.found ? `email_status ${m.status ?? "none"}` : "no match"; rep.no_verified++; }
     // Wrong company guard (Indigo, Dec 16: the campaign was indigo.ca, the email went to a getindigo.ai founder).
-    else if (personOrg && c.apollo_org_id && personOrg !== String(c.apollo_org_id)) { result = `works at another company (${m.email.split("@")[1]})`; }
+    // Wrong company guard (Indigo, Dec 16: the campaign was indigo.ca, the email went to a getindigo.ai founder). The email
+    // domain must match the campaign's domain unless Apollo confirms the same organization (Arca, Dec 17: arc-a.org and
+    // arcaresourcing.com slipped through for an arcaconsulting.co.uk campaign because the match had no organization id).
+    else if (personOrg && c.apollo_org_id && personOrg !== String(c.apollo_org_id) && !emailAtDomain(m.email, c.domain)) { result = `works at another company (${m.email.split("@")[1]})`; }
+    else if (!(personOrg && c.apollo_org_id && personOrg === String(c.apollo_org_id)) && c.domain && !emailAtDomain(m.email, c.domain)) { result = `email domain is not ${c.domain} (${m.email.split("@")[1]})`; }
     else if (shape!.location && !isUS(shape!.location)) { result = `not US (${shape!.location})`; }
     else {
       const dup = await one("SELECT 1 FROM postman_people WHERE campaign_id = $1 AND lower(name) = lower($2)", [c.id, n.clean]);
