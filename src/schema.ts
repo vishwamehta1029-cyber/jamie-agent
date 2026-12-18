@@ -581,6 +581,30 @@ BEGIN
   END IF;
 END $$;
 
+-- One time (Dec 17 2026, evening): pickOrg took the ACCOUNT id of companies already saved in Apollo instead of their
+-- organization id, so people search found nobody (Hex, Handshake, n8n...). Forget those cached picks and queue the jobs again.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM settings WHERE key = 'migr_20261217b_requeue_account_ids') THEN
+    DELETE FROM postman_orgs o USING postman_campaigns c
+      WHERE c.created_by = 'cron' AND c.status = 'stopped'
+        AND (c.stop_reason LIKE 'Apollo search found no US people%' OR c.stop_reason ~ '^no verified US contacts found \(\d+ of')
+        AND NOT EXISTS (SELECT 1 FROM postman_people p WHERE p.campaign_id = c.id)
+        AND c.apollo_org_id IS NOT NULL AND o.apollo_org_id = c.apollo_org_id;
+    UPDATE jobs j SET postman_state = 'queued', postman_note = 'requeued Dec 17 2026 after the Apollo account id fix', updated_at = now()
+      FROM postman_campaigns c
+      WHERE c.job_id = j.id AND c.created_by = 'cron' AND c.status = 'stopped'
+        AND (c.stop_reason LIKE 'Apollo search found no US people%' OR c.stop_reason ~ '^no verified US contacts found \(\d+ of')
+        AND NOT EXISTS (SELECT 1 FROM postman_people p WHERE p.campaign_id = c.id)
+        AND j.postman_state IN ('no_verified', 'no_org');
+    UPDATE postman_campaigns c SET stop_reason = left(c.stop_reason || ' (requeued after account id fix)', 300)
+      WHERE c.created_by = 'cron' AND c.status = 'stopped'
+        AND (c.stop_reason LIKE 'Apollo search found no US people%' OR c.stop_reason ~ '^no verified US contacts found \(\d+ of')
+        AND NOT EXISTS (SELECT 1 FROM postman_people p WHERE p.campaign_id = c.id);
+    INSERT INTO settings (key, value) VALUES ('migr_20261217b_requeue_account_ids', 'true') ON CONFLICT (key) DO NOTHING;
+  END IF;
+END $$;
+
 -- Auto-apply, code first (Dec 2026): which option finished each application, reason codes, form plan cache,
 -- encrypted portal credentials, confirmation emails, model usage.
 ALTER TABLE applications ADD COLUMN IF NOT EXISTS ats_tier INT;

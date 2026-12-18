@@ -270,30 +270,43 @@ export const companyKey = (s: string) => s.toLowerCase().replace(/[,.]/g, " ").r
 /** Best organization for a company name from Apollo organization search results: exact normalized name, else none. */
 export function pickOrg(orgs: any[], company: string): { id: string; name: string; domain: string | null; employees: number | null } | null {
   const want = companyKey(company);
+  // Apollo's company search returns two buckets. 'organizations' rows carry the organization id in id and the domain in
+  // primary_domain. 'accounts' rows (companies already saved in Apollo) carry an ACCOUNT id in id: the organization id is
+  // organization_id and the domain is domain. People search by an account id matches nobody (Hex, Handshake, Dec 17).
+  const orgIdOf = (o: any) => (o?.organization_id ? String(o.organization_id) : o && !("organization_id" in o) && o.id ? String(o.id) : null);
+  const domainOf = (o: any) => String(o.primary_domain ?? o.domain ?? o.website_url ?? "").toLowerCase().replace(/^https?:\/\//, "").replace(/^www\./, "").split("/")[0];
   // Several Apollo orgs can share a name (Intelligems .io vs .eu, many "Handshake"s). Take the strongest exact match:
   // one with a domain, then the most employees, then a non-country TLD, instead of whichever Apollo listed first.
-  const domainOf = (o: any) => String(o.primary_domain ?? o.website_url ?? "").toLowerCase().replace(/^https?:\/\//, "").replace(/^www\./, "").split("/")[0];
   const rank = (o: any) => {
     const d = domainOf(o);
     const n = Number(o.estimated_num_employees);
     return [d ? 1 : 0, Number.isFinite(n) && n > 0 ? n : 0, /\.(com|io|ai|co|org|net|us|dev|app|tech)$/.test(d) ? 1 : 0];
   };
-  const exact = (orgs ?? []).filter((o) => o?.id && companyKey(String(o.name ?? "")) === want);
+  const exact = (orgs ?? []).filter((o) => orgIdOf(o) && companyKey(String(o.name ?? "")) === want);
   const hit = exact
     .map((o, i) => ({ o, i, r: rank(o) }))
     .sort((a, b) => b.r[0] - a.r[0] || b.r[1] - a.r[1] || b.r[2] - a.r[2] || a.i - b.i)[0]?.o;
   if (!hit) return null;
-  const domain = String(hit.primary_domain ?? hit.website_url ?? "").toLowerCase().replace(/^https?:\/\//, "").replace(/^www\./, "").split("/")[0] || null;
+  const domain = domainOf(hit) || null;
   const n = Number(hit.estimated_num_employees);
-  return { id: String(hit.id), name: String(hit.name), domain, employees: Number.isFinite(n) && n > 0 ? Math.floor(n) : null };
+  return { id: orgIdOf(hit)!, name: String(hit.name), domain, employees: Number.isFinite(n) && n > 0 ? Math.floor(n) : null };
+}
+
+/** True when an email's domain is the campaign's domain or a subdomain of it. */
+export function emailAtDomain(email: string, domain: string | null): boolean {
+  const d = String(domain ?? "").toLowerCase().replace(/^www\./, "");
+  const e = String(email ?? "").toLowerCase().split("@")[1] ?? "";
+  return !!d && !!e && (e === d || e.endsWith(`.${d}`));
 }
 
 /** Apollo person (search or match response) to our shape. Field names are defensive: see the PR's unverified list. */
 export function apolloPersonShape(p: any): { id: string; name: string; title: string; location: string } | null {
-  if (!p?.id) return null;
+  // Saved contacts in people search carry a contact id in id and the Apollo person id in person_id; people/match needs the latter.
+  const id = p?.person_id ?? p?.id;
+  if (!id) return null;
   const name = String(p.name ?? [p.first_name, p.last_name ?? p.last_name_obfuscated].filter(Boolean).join(" ")).trim();
   const location = [p.city, p.state, p.country].filter(Boolean).join(", ") || String(p.present_raw_address ?? p.location ?? "");
-  return { id: String(p.id), name, title: String(p.title ?? p.headline ?? "").trim(), location };
+  return { id: String(id), name, title: String(p.title ?? p.headline ?? "").trim(), location };
 }
 
 export type Candidate = { apollo_person_id: string; title: string; location: string; bucket: string; score: number; cta: "chat" | "refer"; why: string };
